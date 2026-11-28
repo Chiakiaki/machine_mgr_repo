@@ -136,6 +136,10 @@ def detach_scheduler(ctx, poll: float) -> int:
                        capture_output=True, text=True)
         proc = subprocess.run([
             "systemd-run", "--user", "--unit", UNIT, "--collect",
+            # A local job is a child of this unit's cgroup: with the default
+            # KillMode=control-group, stopping the scheduler would kill the
+            # training process. Only the scheduler itself should die.
+            "--property=KillMode=process",
             "--working-directory", str(REPO_ROOT),
             "--", "bash", "-c", inner,
         ], capture_output=True, text=True)
