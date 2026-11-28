@@ -768,6 +768,8 @@ def build_parser() -> argparse.ArgumentParser:
     q = jsub.add_parser("fetch", help="copy a declared artifact back here")
     q.add_argument("run_id")
     q.add_argument("--artifact", default=None)
+    q.add_argument("--path", action="append", default=None,
+                   help="repo-relative path to fetch instead of the declared artifact paths")
     q.add_argument("--dest")
     q = jsub.add_parser("queue", help="batch submissions that run one at a time")
     qsub = q.add_subparsers(dest="queue_command", required=True)
@@ -847,7 +849,8 @@ def main(argv: list[str] | None = None) -> int:
         if cmd == "cancel":
             return job_cli.cmd_cancel(ctx, args.run_id)
         if cmd == "fetch":
-            return job_cli.cmd_fetch(ctx, args.run_id, args.artifact, args.dest)
+            return job_cli.cmd_fetch(ctx, args.run_id, args.artifact, args.dest,
+                                     paths=args.path)
         if cmd == "sync":
             return job_cli.cmd_sync(ctx, args.machine, args.repo)
         if cmd == "queue":

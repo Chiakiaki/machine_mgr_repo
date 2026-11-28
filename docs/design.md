@@ -161,6 +161,41 @@ whether the repo already has a run active. Errors can be overridden explicitly
 The run directory is the source of truth. `queue.yaml` and `jobs.yaml` are
 caches of intent that are reconciled against it.
 
+### 4.4 Where results live
+
+Training output is written by the **training script**, inside the repository, on
+the **training host** — `machine_mgr` never redirects it:
+
+```
+<training-host>:/home/<user>/project/<repo>/logs/benchmark/<run_name>/
+    config.yaml  reproduction.yaml  monitor/rank_*/env_*.monitor.csv  models/*.zip
+<training-host>:/home/<user>/project/<repo>/.machine_mgr/runs/<run_id>/
+    command.sh  start.sh  submitted.yaml  log  pid  exit
+```
+
+The controller keeps only bookkeeping, all git-ignored:
+
+```
+<controller>:~/project/machine_mgr_repo/data/
+    machines.yaml (overlay)  jobs.yaml (run registry)  queue.yaml  secrets.yaml
+    artifacts/<run_id>/<repo-relative paths>      # what `job fetch` copied back
+```
+
+`job fetch <run> --artifact logs` copies the descriptor's declared paths into
+`data/artifacts/<run-id>/…`; it does **not** write into the controller's own
+`bdp_benchmark` checkout, so a cloned repo never collects untracked result
+trees and every fetched artifact is keyed by run id. The declared path is
+usually the whole `logs/benchmark` tree (288 MB for 12 runs), so `--path`
+overrides it for a single run (26 MB) or a single file:
+
+```bash
+./machine_mgr job fetch <run> --artifact logs --path logs/benchmark/<run_name>
+./machine_mgr job fetch <run> --artifact logs --path logs/compare_ppo_trpo_tail.csv
+```
+
+Fetching streams a `tar` over ssh and therefore needs key auth; a password-only
+host is refused with an actionable message.
+
 ## 5. Queue
 
 ### 5.1 Durability

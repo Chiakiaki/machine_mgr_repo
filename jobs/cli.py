@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shlex
 import sys
+from pathlib import Path
 
 from local_machines import ssh_tools
 from . import catalog, launcher, preflight, tracker
@@ -174,7 +175,8 @@ def cmd_cancel(ctx, run_id: str) -> int:
     return 0
 
 
-def cmd_fetch(ctx, run_id: str, artifact: str, dest: str | None) -> int:
+def cmd_fetch(ctx, run_id: str, artifact: str, dest: str | None,
+              paths: list[str] | None = None) -> int:
     try:
         run = ctx.runs.get(run_id)
         target = target_for(ctx, run.machine)
@@ -185,12 +187,15 @@ def cmd_fetch(ctx, run_id: str, artifact: str, dest: str | None) -> int:
     if not spec:
         have = ", ".join(repo.descriptor.artifacts) or "none declared"
         return fail(f"artifact '{artifact}' not declared in {run.repo}.machine_mgr.yaml (have: {have})")
+    # --path overrides the descriptor's declared paths, so one run can be
+    # fetched without dragging the whole logs/benchmark tree along.
+    wanted = paths or spec.paths
     out_dir = Path(dest) if dest else Path(ctx.data_dir) / "artifacts" / run.id
     try:
-        tracker.fetch(target.remote, run, spec.paths, out_dir)
+        tracker.fetch(target.remote, run, wanted, out_dir)
     except RuntimeError as exc:
         return fail(str(exc))
-    say(f"fetched {', '.join(spec.paths)} -> {out_dir}")
+    say(f"fetched {', '.join(wanted)} -> {out_dir}")
     return 0
 
 

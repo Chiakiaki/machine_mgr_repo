@@ -144,6 +144,7 @@ descriptor (schema in [docs/job-contract.md](docs/job-contract.md)) and
 ./machine_mgr job logs   <run-id> -n 50
 ./machine_mgr job cancel <run-id>
 ./machine_mgr job fetch  <run-id> --artifact logs
+./machine_mgr job fetch  <run-id> --artifact logs --path logs/benchmark/<run-name>  # one run only
 ./machine_mgr job sync   alienware-m17 bdp_benchmark   # target git pull --ff-only
 ./machine_mgr env  deploy alienware-m17 bdp_benchmark  # run the repo's redeploy.sh there
 ./machine_mgr env  verify alienware-m17 bdp_benchmark
