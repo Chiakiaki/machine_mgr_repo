@@ -78,6 +78,22 @@ class QueueStore:
     def running(self) -> list[QueueEntry]:
         return [e for e in self.entries if e.status == RUNNING]
 
+    def remove_many(self, entries: list[QueueEntry]) -> int:
+        """Delete the given entries from the queue file, atomically.
+
+        One atomic write for the whole selection, so a reader never sees a
+        half-deleted queue. Returns the number actually removed.
+        """
+        ids = {e.id for e in entries}
+        if not ids:
+            return 0
+        before = len(self.entries)
+        self.entries = [e for e in self.entries if e.id not in ids]
+        removed = before - len(self.entries)
+        if removed:
+            self.save()
+        return removed
+
     def clear(self, only_finished: bool = True) -> int:
         before = len(self.entries)
         self.entries = ([e for e in self.entries if e.status in ACTIVE]

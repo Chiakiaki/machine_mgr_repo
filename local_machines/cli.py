@@ -487,6 +487,7 @@ MENU = [
     ("Remote job status", "job-status"),
     ("Tail a run log", "job-logs"),
     ("Cancel a run", "job-cancel"),
+    ("Remove queued jobs…", "queue-remove"),
     ("Deploy/verify a repo environment", "env"),
     ("Doctor: check prerequisites", "doctor"),
 ]
@@ -577,6 +578,32 @@ def _interactive_cancel(ctx: Context) -> None:
     _job_ctx().cmd_cancel(ctx, run.id)
 
 
+def _interactive_queue_remove(ctx: Context) -> None:
+    from jobs import cli as job_cli
+    from jobs.queue import model as qmodel
+    store = ctx.queue
+    pending = [e for e in sorted(store.entries, key=lambda e: e.order)
+               if e.status == qmodel.PENDING]
+    if not pending:
+        print("  no waiting entries")
+        return
+    print()
+    print(f"  {'#':>2s} {'id':12s} {'machine':16s} {'repo':14s} job")
+    print("  " + "-" * 96)
+    for e in pending:
+        print(f"  {e.order:2d} {e.id:12s} {e.machine[:16]:16s} {e.repo[:14]:14s} {e.job}")
+    machines = sorted({e.machine for e in pending})
+    options = [f"#{e.order}  {e.machine}  {e.job}" for e in pending] + \
+              [f"every waiting entry for machine '{m}'" for m in machines]
+    choice = options.index(_choose("remove which entry", options))
+    if choice < len(pending):
+        entry = pending[choice]
+        job_cli.cmd_queue_remove(ctx, entry.id, "", True, False, False, False)
+    else:
+        job_cli.cmd_queue_remove(ctx, "", machines[choice - len(pending)], True,
+                                 False, False, False)
+
+
 def _interactive_env(ctx: Context) -> None:
     from jobs import catalog
     job_cli = _job_ctx()
@@ -651,6 +678,8 @@ def interactive(ctx: Context) -> int:
                 _interactive_logs(ctx)
             elif action == "job-cancel":
                 _interactive_cancel(ctx)
+            elif action == "queue-remove":
+                _interactive_queue_remove(ctx)
             elif action == "env":
                 _interactive_env(ctx)
             elif action == "doctor":
@@ -783,6 +812,9 @@ def build_parser() -> argparse.ArgumentParser:
     r = qsub.add_parser("list", help="show the queue")
     r.add_argument("--refresh", action="store_true",
                    help="reconcile running entries with the target first")
+    r.add_argument("--pending", action="store_true",
+                   help="only entries that are waiting to run, with the numbers "
+                        "`queue remove` accepts")
     r = qsub.add_parser("run", help="drain the queue (one job at a time)")
     r.add_argument("--poll", type=float, default=60.0, help="seconds between checks")
     r.add_argument("--once", action="store_true", help="single scheduling pass, then exit")
@@ -792,6 +824,15 @@ def build_parser() -> argparse.ArgumentParser:
     r = qsub.add_parser("status", help="is the scheduler alive, and what is left")
     r = qsub.add_parser("retry", help="requeue a cancelled/failed entry")
     r.add_argument("entry")
+    r = qsub.add_parser("remove", help="delete queue entries (id, #number, or --machine)")
+    r.add_argument("entry", nargs="?", default="",
+                   help="entry id, id prefix, or the #number shown by `queue list --pending`")
+    r.add_argument("--machine", default="",
+                   help="delete every waiting entry targeting this machine, remote or local")
+    r.add_argument("--include-running", action="store_true",
+                   help="also delete entries marked running (does not stop the job)")
+    r.add_argument("--yes", action="store_true", help="do not prompt for confirmation")
+    r.add_argument("--dry-run", action="store_true", help="show what would be removed")
     r = qsub.add_parser("clear", help="drop finished entries")
     r.add_argument("--all", action="store_true", help="drop everything, including pending")
 
@@ -859,7 +900,8 @@ def main(argv: list[str] | None = None) -> int:
                 return job_cli.cmd_queue_add(ctx, args.machine, args.repo, args.job,
                                              args.extra, args.resume_from, args.allow_duplicate)
             if sub == "list":
-                return job_cli.cmd_queue_list(ctx, refresh=getattr(args, "refresh", False))
+                return job_cli.cmd_queue_list(ctx, refresh=getattr(args, "refresh", False),
+                                              only_pending=getattr(args, "pending", False))
             if sub == "run":
                 return job_cli.cmd_queue_run(ctx, args.poll, args.once, args.dry_run,
                                              getattr(args, "detach", False))
@@ -869,6 +911,10 @@ def main(argv: list[str] | None = None) -> int:
                 return job_cli.cmd_queue_retry(ctx, args.entry)
             if sub == "clear":
                 return job_cli.cmd_queue_clear(ctx, args.all)
+            if sub == "remove":
+                return job_cli.cmd_queue_remove(
+                    ctx, args.entry, args.machine, True, args.include_running,
+                    args.yes, args.dry_run)
 
     if args.command == "env":
         from jobs import cli as job_cli

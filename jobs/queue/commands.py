@@ -57,15 +57,28 @@ def add(ctx, machine: str, repo: str, job: str, extra: str = "",
     return 0
 
 
-def list_entries(ctx, refresh: bool = False) -> int:
+def list_entries(ctx, refresh: bool = False, only_pending: bool = False) -> int:
     store = ctx.queue
     if refresh:
         from .reconcile import reconcile
         for entry_id, status in reconcile(ctx, store, target_for, verbose=True):
             _say(f"[{status}] {entry_id}")
     entries = sorted(store.entries, key=lambda e: e.order)
+    if only_pending:
+        entries = [e for e in entries if e.status == model.PENDING]
     if not entries:
-        _say("queue is empty")
+        _say("queue has no pending entries" if only_pending else "queue is empty")
+        return 0
+    if only_pending:
+        # Numbered so the numbers can be handed straight to `queue remove`.
+        print(f"\n  {'#':>2s} {'id':12s} {'machine':16s} {'repo':14s} {'job':42s} added")
+        print("  " + "-" * 112)
+        for e in entries:
+            print(f"  {e.order:2d} {e.id:12s} {e.machine[:16]:16s} {e.repo[:14]:14s} "
+                  f"{_short(e.job, 42):42s} {e.added or '-'}")
+        _say(f"{len(entries)} pending")
+        for warning in store.warnings:
+            _say(f"warning: {warning}")
         return 0
     print(f"\n  {'id':12s} {'#':>2s} {'machine':16s} {'repo':14s} {'job':42s} "
           f"{'status':9s} {'checked':20s} run")
@@ -101,6 +114,113 @@ def retry(ctx, entry_id: str) -> int:
     entry.finished = ""
     store.save()
     _say(f"requeued {entry.id} (#{entry.order}) {entry.repo}:{entry.job}")
+    return 0
+
+
+def _scheduler_pid(ctx) -> int | None:
+    """Return the pid of a live queue scheduler, or None.
+
+    The scheduler keeps the queue in memory and writes the whole document back,
+    so an external edit made while it runs can be overwritten by its next save.
+    Mutations therefore warn (or refuse) in that situation.
+    """
+    lock_path = Path(ctx.data_dir) / "queue.yaml.lock"
+    try:
+        text = lock_path.read_text().strip()
+    except OSError:
+        return None
+    if not text.startswith("pid "):
+        return None
+    try:
+        pid = int(text.split()[1])
+    except (IndexError, ValueError):
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    except PermissionError:
+        return pid
+    return pid
+
+
+def _resolve_selector(store, selector: str) -> list[QueueEntry]:
+    """Resolve an id, id-prefix or display number to entries."""
+    text = selector.strip().lstrip("#")
+    if not text:
+        return []
+    if text.isdigit():
+        order = int(text)
+        matches = [e for e in store.entries if e.order == order]
+        if matches:
+            return matches
+    try:
+        return [store.get(text)]
+    except KeyError:
+        return []
+
+
+def remove(ctx, selector: str = "", machine: str = "", only_pending: bool = True,
+           include_running: bool = False, assume_yes: bool = False,
+           dry_run: bool = False) -> int:
+    """Delete queue entries: one selector, or every entry for a machine.
+
+    Uses the same single atomic write as `queue add`, so readers see either the
+    whole old document or the whole new one.
+    """
+    store = ctx.queue
+    if machine:
+        selected = [e for e in store.entries if e.machine == machine]
+        if only_pending:
+            selected = [e for e in selected if e.status == model.PENDING]
+    elif selector:
+        selected = _resolve_selector(store, selector)
+        if not selected:
+            _say(f"error: no queue entry matches '{selector}'")
+            _say("hint: `machine_mgr job queue list --pending` shows removable entries with numbers")
+            return 1
+    else:
+        _say("error: give an entry id, a #number, or --machine NAME")
+        return 1
+
+    if not selected:
+        _say(f"no matching entries for machine '{machine}'")
+        return 0
+
+    blocked = [e for e in selected if e.status == model.RUNNING]
+    if blocked and not include_running:
+        keep = [e for e in selected if e.status != model.RUNNING]
+        for e in blocked:
+            _say(f"skipping {e.id} (#{e.order}) {e.repo}:{e.job}: status is running")
+        _say("running entries are left alone; removing their record would not stop the job")
+        _say("use --include-running only when the process is already gone")
+        selected = keep
+        if not selected:
+            return 1
+
+    pid = _scheduler_pid(ctx)
+    if pid is not None:
+        _say(f"a queue scheduler is running (pid {pid})")
+        _say("it holds the queue in memory and rewrites the whole file on every change,")
+        _say("so an edit made now can be silently undone by its next save.")
+        _say("stop it first: systemctl --user stop machine-mgr-queue")
+        _say("note: with the systemd unit that also terminates the job it is running")
+        return 1
+
+    for e in selected:
+        print(f"  {e.id:12s} #{e.order:<3d} {e.machine[:16]:16s} {e.repo[:14]:14s} "
+              f"{_short(e.job, 42):42s} {e.status}", flush=True)
+    if dry_run:
+        _say(f"dry run: {len(selected)} entr{'y' if len(selected)==1 else 'ies'} would be removed")
+        return 0
+    if not assume_yes:
+        answer = input(f"  remove {len(selected)} entr{'y' if len(selected)==1 else 'ies'}? (y/N) ").strip().lower()
+        if not answer.startswith("y"):
+            _say("cancelled")
+            return 0
+
+    removed = store.remove_many(selected)
+    _say(f"removed {removed} entr{'y' if removed == 1 else 'ies'}")
     return 0
 
 

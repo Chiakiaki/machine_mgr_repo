@@ -161,8 +161,26 @@ no babysitting:
 ./machine_mgr job queue list
 ./machine_mgr job queue run --poll 120     # Ctrl-C is safe; rerun to resume
 ./machine_mgr job queue run --dry-run      # plan only: readiness, no submission
+./machine_mgr job queue list --pending     # only what is waiting, numbered
+./machine_mgr job queue remove 3           # delete by #number or id (asks first)
+./machine_mgr job queue remove --machine sry-legion-y7000-iax10
+./machine_mgr job queue remove 3 --dry-run # show what would go, removes nothing
 ./machine_mgr job queue clear              # drop finished entries
 ```
+
+`queue remove` deletes scheduling intent, using the same single atomic write as
+`queue add`, so a reader sees either the whole old document or the whole new
+one. It accepts an id, an id prefix, or the `#number` printed by
+`queue list --pending`, or `--machine NAME` to clear one target's waiting
+entries. The queue is local scheduling intent even when the target is a remote
+host, so `--machine` is the way to clear "that other machine's queue". Entries
+marked `running` are refused unless `--include-running` is given, and that flag
+only removes the record: it never signals the process.
+
+Removal is refused outright while a scheduler holds the lock, because the
+scheduler keeps the queue in memory and rewrites the whole document on every
+change — an edit made underneath it can be silently undone by its next save.
+Stop the scheduler first, then remove.
 
 The queue is **per machine** by design: it is local scheduling intent for that
 host's execution context, so there is nothing to synchronise and no merge
@@ -173,9 +191,17 @@ State is persisted in `data/queue.yaml` (git-ignored) with atomic writes, a coun
 integrity header and a `.bak` fallback, and only one scheduler may run at a time
 (`flock`). Liveness is judged by pid **plus** the process cmdline, so a job
 killed by OOM or a reboot is marked `stale` instead of blocking the queue
-forever. Stopping the scheduler does **not** stop the job already running on the
-target (it is detached there); pending entries stay pending and `job queue run`
-continues where it stopped. Re-queueing an
+forever. Stopping a scheduler started from a shell does **not** stop the job already
+running (it is detached with `setsid`); pending entries stay pending and
+`job queue run` continues where it stopped. That now holds for the systemd unit
+too: it is started with `KillMode=process`, so a stop signals only the scheduler
+and leaves the training process alone. (Before that was set, the default
+`KillMode=control-group` took the detached child down with the unit, and left a
+misleading exit 0.)
+Do not edit the queue file from another process while a scheduler is draining:
+it keeps the queue in memory and rewrites the document on every change, so an
+external edit can be silently undone by its next save. Use `queue remove`, which
+refuses in that situation, and stop the scheduler first. Re-queueing an
 identical job is de-duplicated unless `--allow-duplicate`.
 `--resume-from <run-id>` appends that run's newest checkpoint path, and a
 cancelled job is reported as `cancelled` rather than as failure 143.

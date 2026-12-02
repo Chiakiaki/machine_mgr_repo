@@ -224,14 +224,22 @@ def cmd_queue_add(ctx, machine, repo_name, job, extra="", resume_from="",
     return qcmd.add(ctx, machine, repo_name, job, extra, resume_from, allow_duplicate)
 
 
-def cmd_queue_list(ctx, refresh: bool = False) -> int:
+def cmd_queue_list(ctx, refresh: bool = False, only_pending: bool = False) -> int:
     from .queue import commands as qcmd
-    return qcmd.list_entries(ctx, refresh=refresh)
+    return qcmd.list_entries(ctx, refresh=refresh, only_pending=only_pending)
 
 
 def cmd_queue_retry(ctx, entry_id: str) -> int:
     from .queue import commands as qcmd
     return qcmd.retry(ctx, entry_id)
+
+
+def cmd_queue_remove(ctx, selector: str = "", machine: str = "",
+                     only_pending: bool = True, include_running: bool = False,
+                     assume_yes: bool = False, dry_run: bool = False) -> int:
+    from .queue import commands as qcmd
+    return qcmd.remove(ctx, selector, machine, only_pending, include_running,
+                       assume_yes, dry_run)
 
 
 def cmd_queue_clear(ctx, everything: bool = False) -> int:
