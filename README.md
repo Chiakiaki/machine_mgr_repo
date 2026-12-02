@@ -177,10 +177,16 @@ host, so `--machine` is the way to clear "that other machine's queue". Entries
 marked `running` are refused unless `--include-running` is given, and that flag
 only removes the record: it never signals the process.
 
-Removal is refused outright while a scheduler holds the lock, because the
-scheduler keeps the queue in memory and rewrites the whole document on every
-change — an edit made underneath it can be silently undone by its next save.
-Stop the scheduler first, then remove.
+Every queue mutation — `add`, `retry`, `remove`, `clear` — is refused while a
+scheduler is draining. The scheduler owns the document: it keeps the queue in
+memory and rewrites the whole file on every change, so an edit made underneath
+it can be silently undone by its next save. Stop the scheduler first; the job it
+is running is detached and keeps running (`KillMode=process`), and pending
+entries stay pending for the next `queue run`. Liveness comes from the `flock`,
+not from the pid text in the lock file, so a reused pid cannot wedge the queue.
+
+`queue remove` prompts only on a terminal; in scripts pass `--yes` (otherwise it
+refuses instead of hanging on EOF).
 
 The queue is **per machine** by design: it is local scheduling intent for that
 host's execution context, so there is nothing to synchronise and no merge

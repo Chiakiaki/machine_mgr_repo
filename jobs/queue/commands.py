@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
 import subprocess
 import sys
@@ -26,6 +27,8 @@ def _short(text: str, width: int) -> str:
 
 def add(ctx, machine: str, repo: str, job: str, extra: str = "",
         resume_from: str = "", allow_duplicate: bool = False) -> int:
+    if (refused := _refuse_mutation(ctx, "queue another job")) is not None:
+        return refused
     # Validate here: enqueuing a typo would otherwise fail hours later, when the
     # scheduler reaches that entry.
     try:
@@ -97,6 +100,8 @@ def list_entries(ctx, refresh: bool = False, only_pending: bool = False) -> int:
 
 def retry(ctx, entry_id: str) -> int:
     """Put a cancelled/failed/stale entry back into the pending queue."""
+    if (refused := _refuse_mutation(ctx, "requeue an entry")) is not None:
+        return refused
     store = ctx.queue
     try:
         entry = store.get(entry_id)
@@ -117,31 +122,67 @@ def retry(ctx, entry_id: str) -> int:
     return 0
 
 
-def _scheduler_pid(ctx) -> int | None:
-    """Return the pid of a live queue scheduler, or None.
+def _scheduler_alive(ctx) -> tuple[bool, str]:
+    """Is a queue scheduler draining right now?
 
-    The scheduler keeps the queue in memory and writes the whole document back,
-    so an external edit made while it runs can be overwritten by its next save.
-    Mutations therefore warn (or refuse) in that situation.
+    The authoritative signal is the flock the scheduler holds for its lifetime,
+    not the pid text in the lock file: the pid can be recycled by an unrelated
+    process, which is the same trap the design documents for run liveness. Fall
+    back to pid + /proc cmdline only when the lock file cannot be probed.
     """
     lock_path = Path(ctx.data_dir) / "queue.yaml.lock"
+    holder = ""
+    if not lock_path.exists():
+        return False, ""
     try:
-        text = lock_path.read_text().strip()
+        holder = lock_path.read_text().strip()
     except OSError:
-        return None
-    if not text.startswith("pid "):
-        return None
+        holder = ""
+    probed = False
     try:
-        pid = int(text.split()[1])
-    except (IndexError, ValueError):
+        with open(lock_path, "a+") as handle:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                handle.seek(0)
+                holder = handle.read().strip() or holder or "another process"
+                return True, holder
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                probed = True
+    except OSError:
+        probed = False
+    if probed:
+        # The flock was free: whatever the stale pid label says, no scheduler owns
+        # the queue, so the label must not block anything.
+        return False, holder
+    # Probe unavailable: fall back to pid + cmdline rather than guessing either way.
+    if holder.startswith("pid "):
+        try:
+            pid = int(holder.split()[1])
+            os.kill(pid, 0)
+        except (IndexError, ValueError, ProcessLookupError, PermissionError):
+            return False, holder
+        try:
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            return False, holder
+        if b"machine_mgr" in cmdline or b"queue" in cmdline:
+            return True, holder
+    return False, holder
+
+
+def _refuse_mutation(ctx, action: str) -> int | None:
+    """Explain and return 1 when a draining scheduler makes an edit unsafe."""
+    alive, holder = _scheduler_alive(ctx)
+    if not alive:
         return None
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return None
-    except PermissionError:
-        return pid
-    return pid
+    _say(f"a queue scheduler is running ({holder}); refusing to {action}")
+    _say("it holds the queue in memory and rewrites the whole file on every change,")
+    _say("so an edit made now can be silently undone by its next save.")
+    _say("stop it first: systemctl --user stop machine-mgr-queue")
+    _say("the job it is running is detached and keeps running; pending entries stay pending")
+    return 1
 
 
 def _resolve_selector(store, selector: str) -> list[QueueEntry]:
@@ -198,23 +239,25 @@ def remove(ctx, selector: str = "", machine: str = "", only_pending: bool = True
         if not selected:
             return 1
 
-    pid = _scheduler_pid(ctx)
-    if pid is not None:
-        _say(f"a queue scheduler is running (pid {pid})")
-        _say("it holds the queue in memory and rewrites the whole file on every change,")
-        _say("so an edit made now can be silently undone by its next save.")
-        _say("stop it first: systemctl --user stop machine-mgr-queue")
-        _say("note: with the systemd unit that also terminates the job it is running")
-        return 1
-
     for e in selected:
         print(f"  {e.id:12s} #{e.order:<3d} {e.machine[:16]:16s} {e.repo[:14]:14s} "
               f"{_short(e.job, 42):42s} {e.status}", flush=True)
     if dry_run:
         _say(f"dry run: {len(selected)} entr{'y' if len(selected)==1 else 'ies'} would be removed")
         return 0
+    if (refused := _refuse_mutation(ctx, "remove entries")) is not None:
+        return refused
     if not assume_yes:
-        answer = input(f"  remove {len(selected)} entr{'y' if len(selected)==1 else 'ies'}? (y/N) ").strip().lower()
+        if not sys.stdin.isatty():
+            _say("refusing to prompt without a terminal; pass --yes to remove")
+            return 1
+        try:
+            answer = input(
+                f"  remove {len(selected)} entr{'y' if len(selected)==1 else 'ies'}? (y/N) "
+            ).strip().lower()
+        except EOFError:
+            _say("cancelled")
+            return 0
         if not answer.startswith("y"):
             _say("cancelled")
             return 0
@@ -225,6 +268,8 @@ def remove(ctx, selector: str = "", machine: str = "", only_pending: bool = True
 
 
 def clear(ctx, everything: bool = False) -> int:
+    if (refused := _refuse_mutation(ctx, "clear entries")) is not None:
+        return refused
     removed = ctx.queue.clear(only_finished=not everything)
     _say(f"removed {removed} entr{'y' if removed == 1 else 'ies'}")
     return 0
@@ -294,16 +339,7 @@ def status(ctx) -> int:
     """Report scheduler liveness + queue counts."""
     store = ctx.queue
     lock_path = store.path.with_name(store.path.name + ".lock")
-    holder = ""
-    if lock_path.exists():
-        holder = lock_path.read_text().strip()
-    alive = False
-    if holder.startswith("pid "):
-        try:
-            os.kill(int(holder.split()[1]), 0)
-            alive = True
-        except (ValueError, ProcessLookupError, PermissionError):
-            alive = False
+    alive, holder = _scheduler_alive(ctx)
     unit_state = ""
     try:
         proc = subprocess.run(["systemctl", "--user", "is-active", UNIT],

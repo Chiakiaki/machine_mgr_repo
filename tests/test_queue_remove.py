@@ -87,13 +87,58 @@ def test_running_entries_are_skipped_unless_forced(tmp_path):
 
 
 def test_refuses_while_a_scheduler_holds_the_lock(tmp_path):
+    from jobs.queue.lock import scheduler_lock
     ctx = FakeCtx(tmp_path)
     a, _, _ = _seed(ctx)
-    (tmp_path / "queue.yaml.lock").write_text(f"pid {os.getpid()}\n")
-    # the store must be untouched, and the caller told why
-    assert qcmd.remove(ctx, a.id, assume_yes=True) == 1
+    with scheduler_lock(tmp_path / "queue.yaml.lock"):
+        # the store must be untouched, and the caller told why
+        assert qcmd.remove(ctx, a.id, assume_yes=True) == 1
     assert a.id in [e.id for e in ctx.queue.entries]
     assert a.id in [e.id for e in QueueStore(tmp_path / "queue.yaml").entries]
+
+
+def test_recycled_pid_in_a_stale_lock_does_not_block(tmp_path):
+    # flock is the authority: a dead scheduler's reused pid must not wedge the queue
+    ctx = FakeCtx(tmp_path)
+    a, _, _ = _seed(ctx)
+    (tmp_path / "queue.yaml.lock").write_text("pid 1\n")
+    assert qcmd.remove(ctx, a.id, assume_yes=True) == 0
+    assert a.id not in [e.id for e in ctx.queue.entries]
+
+
+def test_other_mutators_refuse_while_a_scheduler_drains(tmp_path, monkeypatch):
+    import types
+    from jobs.queue.lock import scheduler_lock
+    ctx = FakeCtx(tmp_path)
+    a, _, _ = _seed(ctx)
+    monkeypatch.setattr(qcmd, "target_for",
+                        lambda ctx, machine: types.SimpleNamespace(remote=None, project_root="/tmp"))
+    monkeypatch.setattr(qcmd.catalog, "resolve_repo",
+                        lambda *args, **kw: types.SimpleNamespace(
+                            name="bdp_benchmark", jobs=["scripts/job_scripts/a.yaml"]))
+    with scheduler_lock(tmp_path / "queue.yaml.lock"):
+        assert qcmd.add(ctx, "alienware-m17", "bdp_benchmark",
+                        "scripts/job_scripts/a.yaml") == 1
+        assert qcmd.retry(ctx, a.id) == 1
+        assert qcmd.clear(ctx) == 1
+    # nothing was written underneath the scheduler
+    assert len(QueueStore(tmp_path / "queue.yaml").entries) == 3
+
+
+def test_non_interactive_remove_requires_yes(tmp_path, monkeypatch):
+    ctx = FakeCtx(tmp_path)
+    a, _, _ = _seed(ctx)
+
+    class NoTty:
+        def isatty(self):
+            return False
+
+        def readline(self):
+            raise AssertionError("must not prompt without a terminal")
+
+    monkeypatch.setattr(sys, "stdin", NoTty())
+    assert qcmd.remove(ctx, a.id) == 1
+    assert a.id in [e.id for e in ctx.queue.entries]
 
 
 def test_stale_lock_from_a_dead_pid_does_not_block(tmp_path):
@@ -102,6 +147,15 @@ def test_stale_lock_from_a_dead_pid_does_not_block(tmp_path):
     (tmp_path / "queue.yaml.lock").write_text("pid 999999\n")
     assert qcmd.remove(ctx, a.id, assume_yes=True) == 0
     assert a.id not in [e.id for e in ctx.queue.entries]
+
+
+def test_dry_run_is_read_only_and_works_while_a_scheduler_drains(tmp_path):
+    from jobs.queue.lock import scheduler_lock
+    ctx = FakeCtx(tmp_path)
+    a, _, _ = _seed(ctx)
+    with scheduler_lock(tmp_path / "queue.yaml.lock"):
+        assert qcmd.remove(ctx, a.id, dry_run=True) == 0
+    assert a.id in [e.id for e in ctx.queue.entries]
 
 
 def test_dry_run_removes_nothing(tmp_path):

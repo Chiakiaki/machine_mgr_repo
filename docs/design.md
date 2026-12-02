@@ -209,7 +209,10 @@ host is refused with an actionable message.
 - **Tolerant load**: a corrupt queue never raises; it warns and starts empty, so
   it cannot break unrelated commands.
 - **Single scheduler**: `flock` on `data/queue.yaml.lock`; a second scheduler
-  exits and names the holder pid.
+  exits and names the holder pid. The lock is also the scheduler's liveness
+  signal: `queue status` and every mutator probe it with a non-blocking
+  `flock`, falling back to pid + `/proc/<pid>/cmdline` only when the file cannot
+  be probed — a recycled pid must not read as a live scheduler.
 
 ### 5.2 Lifecycle and liveness
 
@@ -219,7 +222,9 @@ A run is alive only if its pid exists **and** `/proc/<pid>/cmdline` still
 matches `command.sh`. This matters twice: a `kill -0` alone reports a reused pid
 after a reboot as running, and the exit file is written by an `EXIT` trap that
 `SIGKILL`, OOM and reboots never run — so "no exit file" does not mean "running".
-Dead directories get a `stale` marker and stop blocking the queue.
+Dead directories get a `stale` marker and stop blocking the queue. Scheduler
+liveness follows the same principle (flock first, pid + cmdline as fallback),
+so a stale lock whose pid was recycled cannot block the queue.
 
 Reconciliation maps the run state onto the entry: `finished → done`,
 `cancelled → cancelled`, `failed → failed`, `lost → stale`. It runs at the start
@@ -248,6 +253,7 @@ state and counts, and prints the resume command when the scheduler is gone.
 | Machine unreachable | entry left as-is with a note; nothing is guessed |
 | Controller dies between remote start and local save | entry stays `pending`; `max_parallel` prevents a concurrent duplicate, worst case is one redundant serial re-run |
 | Scheduler killed with its session | `systemd-run` unit survives; if not, restart + reconcile |
+| Queue mutated while a scheduler drains | refused by every mutator (`add`, `retry`, `remove`, `clear`): stop the scheduler first; a running job survives the stop |
 
 ### 5.5 Resume
 
@@ -255,6 +261,24 @@ state and counts, and prints the resume command when the scheduler is gone.
 `Run directory:`, then `models/*.zip`, final model preferred) and appends
 `--resume_model_path …`, which the training code supports. `queue retry <entry>`
 puts a cancelled/failed entry back to `pending` without touching its history.
+
+### 5.6 Mutating the queue
+
+`queue add`, `retry`, `remove` and `clear` all rewrite `data/queue.yaml` through
+the same atomic document write, and none of them is safe underneath a draining
+scheduler: the scheduler holds its own copy in memory and saves the whole
+document, so an edit made behind it can be silently undone. They therefore all
+refuse while the lock is held and say how to stop the scheduler — the running
+job survives that stop (`KillMode=process`).
+
+`queue remove` deletes scheduling intent only. It accepts an entry id (a unique
+prefix is enough), the `#number` printed by `queue list --pending`, or
+`--machine NAME` for one target's waiting entries; the queue is local intent
+even when the entries name a remote host. Running entries are skipped unless
+`--include-running`, which deletes the record and never signals the process —
+`preflight` still blocks a duplicate run because it reads run directories, not
+the queue. `--yes` is required when stdin is not a terminal, and `--dry-run`
+prints the selection without writing.
 
 ## 6. Inventory distribution
 
