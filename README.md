@@ -188,6 +188,11 @@ not from the pid text in the lock file, so a reused pid cannot wedge the queue.
 `queue remove` prompts only on a terminal; in scripts pass `--yes` (otherwise it
 refuses instead of hanging on EOF).
 
+Concurrent queue commands are serialised on a separate write lock, and every
+mutation re-reads `queue.yaml` inside that window before writing — so two
+simultaneous `add`/`remove` commands cannot silently drop each other's entry, and
+a mutation sees entries queued since the command started.
+
 The queue is **per machine** by design: it is local scheduling intent for that
 host's execution context, so there is nothing to synchronise and no merge
 conflicts; a controller that dies cannot corrupt another machine's queue. Use

@@ -6,11 +6,12 @@ import fcntl
 import os
 import subprocess
 import sys
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from .. import catalog
 from ..targets import target_for
-from . import model, scheduler
+from . import lock, model, scheduler
 from .model import QueueEntry
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -27,10 +28,8 @@ def _short(text: str, width: int) -> str:
 
 def add(ctx, machine: str, repo: str, job: str, extra: str = "",
         resume_from: str = "", allow_duplicate: bool = False) -> int:
-    if (refused := _refuse_mutation(ctx, "queue another job")) is not None:
-        return refused
-    # Validate here: enqueuing a typo would otherwise fail hours later, when the
-    # scheduler reaches that entry.
+    # Validate first (this can hit the network); the window is taken only for
+    # the write. Enqueuing a typo would otherwise fail hours later.
     try:
         target = target_for(ctx, machine)
         repo_ref = catalog.resolve_repo(target.remote, target.project_root, repo)
@@ -46,17 +45,20 @@ def add(ctx, machine: str, repo: str, job: str, extra: str = "",
             _say(f"error: '{job}' is not a job in {repo_ref.name}. Candidates:\n      {hint}")
             return 1
 
-    entry = QueueEntry(machine=machine, repo=repo_ref.name, job=job,
-                       extra=extra, resume_from=resume_from)
-    stored = ctx.queue.add(entry, allow_duplicate=allow_duplicate)
-    if stored.id != entry.id:
-        _say(f"already queued as {stored.id} ({stored.status}); skipped")
-        return 0
-    _say(f"queued {stored.id} [#{stored.order}] {repo}:{job}")
-    if extra:
-        _say(f"extra: {extra}")
-    if resume_from:
-        _say(f"resume from run {resume_from}")
+    with _mutation(ctx, "queue another job") as store:
+        if store is None:
+            return 1
+        entry = QueueEntry(machine=machine, repo=repo_ref.name, job=job,
+                           extra=extra, resume_from=resume_from)
+        stored = store.add(entry, allow_duplicate=allow_duplicate)
+        if stored.id != entry.id:
+            _say(f"already queued as {stored.id} ({stored.status}); skipped")
+            return 0
+        _say(f"queued {stored.id} [#{stored.order}] {repo}:{job}")
+        if extra:
+            _say(f"extra: {extra}")
+        if resume_from:
+            _say(f"resume from run {resume_from}")
     return 0
 
 
@@ -100,25 +102,25 @@ def list_entries(ctx, refresh: bool = False, only_pending: bool = False) -> int:
 
 def retry(ctx, entry_id: str) -> int:
     """Put a cancelled/failed/stale entry back into the pending queue."""
-    if (refused := _refuse_mutation(ctx, "requeue an entry")) is not None:
-        return refused
-    store = ctx.queue
-    try:
-        entry = store.get(entry_id)
-    except KeyError as exc:
-        _say(f"error: {exc}")
-        return 1
-    if entry.status == model.RUNNING:
-        _say(f"error: {entry.id} is still running; cancel it first")
-        return 1
-    previous = entry.status
-    entry.status = model.PENDING
-    entry.run_id = ""
-    entry.note = f"retried from {previous}"
-    entry.started = ""
-    entry.finished = ""
-    store.save()
-    _say(f"requeued {entry.id} (#{entry.order}) {entry.repo}:{entry.job}")
+    with _mutation(ctx, "requeue an entry") as store:
+        if store is None:
+            return 1
+        try:
+            entry = store.get(entry_id)
+        except KeyError as exc:
+            _say(f"error: {exc}")
+            return 1
+        if entry.status == model.RUNNING:
+            _say(f"error: {entry.id} is still running; cancel it first")
+            return 1
+        previous = entry.status
+        entry.status = model.PENDING
+        entry.run_id = ""
+        entry.note = f"retried from {previous}"
+        entry.started = ""
+        entry.finished = ""
+        store.save()
+        _say(f"requeued {entry.id} (#{entry.order}) {entry.repo}:{entry.job}")
     return 0
 
 
@@ -172,17 +174,40 @@ def _scheduler_alive(ctx) -> tuple[bool, str]:
     return False, holder
 
 
-def _refuse_mutation(ctx, action: str) -> int | None:
-    """Explain and return 1 when a draining scheduler makes an edit unsafe."""
-    alive, holder = _scheduler_alive(ctx)
-    if not alive:
-        return None
-    _say(f"a queue scheduler is running ({holder}); refusing to {action}")
-    _say("it holds the queue in memory and rewrites the whole file on every change,")
-    _say("so an edit made now can be silently undone by its next save.")
-    _say("stop it first: systemctl --user stop machine-mgr-queue")
-    _say("the job it is running is detached and keeps running; pending entries stay pending")
-    return 1
+def _lock_holder(ctx) -> str:
+    try:
+        return (Path(ctx.data_dir) / "queue.yaml.lock").read_text().strip() or "another process"
+    except OSError:
+        return "another process"
+
+
+@contextmanager
+def _mutation(ctx, action: str):
+    """Exclusive window for a queue write.
+
+    Sibling writers serialize on a dedicated mutex; the scheduler lock is then
+    held for the write itself, so a scheduler cannot start halfway through the
+    read-modify-write. The store is reloaded inside the window, so a mutation
+    always applies to the document as it is now rather than to a stale copy.
+    Yields the store, or None when a draining scheduler refuses the mutation.
+    """
+    store = ctx.queue
+    mutex_path = store.path.with_name(store.path.name + ".write.lock")
+    sched_path = store.path.with_name(store.path.name + ".lock")
+    with ExitStack() as stack:
+        stack.enter_context(lock.mutation_lock(mutex_path))
+        try:
+            stack.enter_context(lock.scheduler_lock(sched_path, label=False))
+        except lock.QueueLocked:
+            _say(f"a queue scheduler is running ({_lock_holder(ctx)}); refusing to {action}")
+            _say("it holds the queue in memory and rewrites the whole file on every change,")
+            _say("so an edit made now can be silently undone by its next save.")
+            _say("stop it first: systemctl --user stop machine-mgr-queue")
+            _say("the job it is running is detached and keeps running; pending entries stay pending")
+            yield None
+        else:
+            store.reload()
+            yield store
 
 
 def _resolve_selector(store, selector: str) -> list[QueueEntry]:
@@ -245,8 +270,6 @@ def remove(ctx, selector: str = "", machine: str = "", only_pending: bool = True
     if dry_run:
         _say(f"dry run: {len(selected)} entr{'y' if len(selected)==1 else 'ies'} would be removed")
         return 0
-    if (refused := _refuse_mutation(ctx, "remove entries")) is not None:
-        return refused
     if not assume_yes:
         if not sys.stdin.isatty():
             _say("refusing to prompt without a terminal; pass --yes to remove")
@@ -262,15 +285,26 @@ def remove(ctx, selector: str = "", machine: str = "", only_pending: bool = True
             _say("cancelled")
             return 0
 
-    removed = store.remove_many(selected)
+    ids = {e.id for e in selected}
+    with _mutation(ctx, "remove entries") as current:
+        if current is None:
+            return 1
+        fresh = [e for e in current.entries if e.id in ids]
+        still_running = [e for e in fresh if e.status == model.RUNNING]
+        if still_running and not include_running:
+            for entry in still_running:
+                _say(f"skipping {entry.id} (#{entry.order}): status changed to running")
+            fresh = [e for e in fresh if e.status != model.RUNNING]
+        removed = current.remove_many(fresh)
     _say(f"removed {removed} entr{'y' if removed == 1 else 'ies'}")
     return 0
 
 
 def clear(ctx, everything: bool = False) -> int:
-    if (refused := _refuse_mutation(ctx, "clear entries")) is not None:
-        return refused
-    removed = ctx.queue.clear(only_finished=not everything)
+    with _mutation(ctx, "clear entries") as store:
+        if store is None:
+            return 1
+        removed = store.clear(only_finished=not everything)
     _say(f"removed {removed} entr{'y' if removed == 1 else 'ies'}")
     return 0
 

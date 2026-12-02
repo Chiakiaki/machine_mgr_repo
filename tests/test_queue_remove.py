@@ -115,7 +115,9 @@ def test_other_mutators_refuse_while_a_scheduler_drains(tmp_path, monkeypatch):
                         lambda ctx, machine: types.SimpleNamespace(remote=None, project_root="/tmp"))
     monkeypatch.setattr(qcmd.catalog, "resolve_repo",
                         lambda *args, **kw: types.SimpleNamespace(
-                            name="bdp_benchmark", jobs=["scripts/job_scripts/a.yaml"]))
+                            name="bdp_benchmark",
+                            jobs=["scripts/job_scripts/a.yaml", "scripts/job_scripts/b.yaml",
+                                  "scripts/job_scripts/ext.yaml"]))
     with scheduler_lock(tmp_path / "queue.yaml.lock"):
         assert qcmd.add(ctx, "alienware-m17", "bdp_benchmark",
                         "scripts/job_scripts/a.yaml") == 1
@@ -208,3 +210,54 @@ def test_machine_filter_works_for_remote_targets(tmp_path):
     survivors = [e.id for e in ctx.queue.entries]
     assert survivors == [local.id]
     assert remote_a.id not in survivors and remote_b.id not in survivors
+
+
+def _patch_add_dependencies(monkeypatch):
+    import types
+    monkeypatch.setattr(qcmd, "target_for",
+                        lambda ctx, machine: types.SimpleNamespace(remote=None, project_root="/tmp"))
+    monkeypatch.setattr(qcmd.catalog, "resolve_repo",
+                        lambda *args, **kw: types.SimpleNamespace(
+                            name="bdp_benchmark",
+                            jobs=["scripts/job_scripts/a.yaml", "scripts/job_scripts/b.yaml",
+                                  "scripts/job_scripts/ext.yaml"]))
+
+
+def test_add_reloads_the_document_before_writing(tmp_path, monkeypatch):
+    """A mutation must not overwrite entries written since this ctx loaded."""
+    _patch_add_dependencies(monkeypatch)
+    ctx = FakeCtx(tmp_path)                       # loaded an empty queue
+    external = QueueStore(tmp_path / "queue.yaml")
+    external.add(_entry(job="scripts/job_scripts/ext.yaml"))
+
+    assert qcmd.add(ctx, "alienware-m17", "bdp_benchmark",
+                    "scripts/job_scripts/a.yaml") == 0
+    entries = QueueStore(tmp_path / "queue.yaml").entries
+    assert {e.job for e in entries} == {
+        "scripts/job_scripts/ext.yaml", "scripts/job_scripts/a.yaml"}
+
+
+def test_concurrent_adds_do_not_lose_an_entry(tmp_path, monkeypatch):
+    import threading
+    _patch_add_dependencies(monkeypatch)
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+
+    def worker(name: str) -> None:
+        ctx = FakeCtx(tmp_path)                   # one store per "process"
+        try:
+            barrier.wait(5)
+            assert qcmd.add(ctx, "alienware-m17", "bdp_benchmark",
+                            f"scripts/job_scripts/{name}.yaml") == 0
+        except BaseException as exc:              # noqa: BLE001 - reported below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(n,)) for n in ("a", "b")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(15)
+    assert not errors
+    entries = QueueStore(tmp_path / "queue.yaml").entries
+    assert {e.job for e in entries} == {
+        "scripts/job_scripts/a.yaml", "scripts/job_scripts/b.yaml"}

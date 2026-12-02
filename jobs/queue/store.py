@@ -34,6 +34,12 @@ class QueueStore:
             self.entries.append(QueueEntry(**{k: v for k, v in raw.items() if k in known}))
         self._reindex()
 
+    def reload(self) -> None:
+        """Re-read the document; used inside the mutation window."""
+        self.entries.clear()
+        self.warnings.clear()
+        self.load()
+
     def _reindex(self) -> None:
         for i, entry in enumerate(sorted(self.entries, key=lambda e: (e.order, e.added)), 1):
             entry.order = i

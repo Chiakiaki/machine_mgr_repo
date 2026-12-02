@@ -208,6 +208,11 @@ host is refused with an actionable message.
   `.bak`.
 - **Tolerant load**: a corrupt queue never raises; it warns and starts empty, so
   it cannot break unrelated commands.
+- **Serialised writers**: every mutator takes a dedicated write lock
+  (`data/queue.yaml.write.lock`), re-reads the document, and only then takes the
+  scheduler lock for its atomic write. Two concurrent `add`/`remove` commands
+  therefore cannot lose each other's entry, and a mutation applies to the
+  current document rather than to a copy loaded minutes earlier.
 - **Single scheduler**: `flock` on `data/queue.yaml.lock`; a second scheduler
   exits and names the holder pid. The lock is also the scheduler's liveness
   signal: `queue status` and every mutator probe it with a non-blocking
@@ -271,7 +276,9 @@ document, so an edit made behind it can be silently undone. They therefore all
 refuse while the lock is held and say how to stop the scheduler — the running
 job survives that stop (`KillMode=process`).
 
-`queue remove` deletes scheduling intent only. It accepts an entry id (a unique
+Every mutator runs inside one window: the write lock serialises peers, the
+scheduler lock excludes a draining scheduler, and `queue.yaml` is re-read before
+the write. `queue remove` deletes scheduling intent only. It accepts an entry id (a unique
 prefix is enough), the `#number` printed by `queue list --pending`, or
 `--machine NAME` for one target's waiting entries; the queue is local intent
 even when the entries name a remote host. Running entries are skipped unless
