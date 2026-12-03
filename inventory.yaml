@@ -24,3 +24,14 @@ machines:
   os_version: Ubuntu 24.04.5 LTS
   tags: []
   notes: training machine (RTX 3070 Ti)
+- mac: fc:b3:bc:ae:03:80
+  name: alienware-m15-r6
+  hostname: ruoyu-Alienware-m15-R6
+  ssh_user: ruoyu
+  ssh_port: 22
+  project_root: ~/project
+  os: ubuntu
+  os_version: Ubuntu 24.04.5 LTS
+  tags: []
+  notes: Alienware m15 R6; Ubuntu 24.04.5; RTX 3070 Laptop sm_86; driver 580.196.07;
+    project ~/project
