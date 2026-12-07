@@ -6,6 +6,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from . import atomic
+from .lock import mutation_lock
 from .model import ACTIVE, PENDING, RUNNING, QueueEntry, now
 
 HEADER = "# machine_mgr submission queue — atomic writes, .bak fallback; safe to read anytime\n"
@@ -44,7 +45,7 @@ class QueueStore:
         for i, entry in enumerate(sorted(self.entries, key=lambda e: (e.order, e.added)), 1):
             entry.order = i
 
-    def save(self) -> None:
+    def _write(self) -> None:
         self._reindex()
         payload = [asdict(e) for e in sorted(self.entries, key=lambda e: e.order)]
         document = {
@@ -55,6 +56,35 @@ class QueueStore:
             "entries": payload,
         }
         atomic.write_document(self.path, document, header=HEADER)
+
+    def save(self) -> None:
+        self._write()
+
+    def _merge_disk(self) -> None:
+        """Adopt entries another process appended since this store loaded.
+
+        The scheduler is long-lived; a `queue add` from a controller must not be
+        overwritten by the scheduler's next document write. Disk-only ids are
+        appended; entries known here keep this process's newer status.
+        """
+        if not self.path.exists():
+            return
+        disk = QueueStore(self.path)
+        known = {entry.id for entry in self.entries}
+        for entry in disk.entries:
+            if entry.id not in known:
+                self.entries.append(entry)
+
+    def merge_save(self) -> None:
+        """Persist, first merging writes from other processes (scheduler-side save)."""
+        with mutation_lock(self.path.with_name(self.path.name + ".lock")):
+            self._merge_disk()
+            self._write()
+
+    def merge_from_disk(self) -> None:
+        """Refresh from disk (scheduler loop): pick up additions, keep our statuses."""
+        with mutation_lock(self.path.with_name(self.path.name + ".lock")):
+            self._merge_disk()
 
     # ── queries ────────────────────────────────────────────────────────────
     def add(self, entry: QueueEntry, allow_duplicate: bool = False) -> QueueEntry:

@@ -83,7 +83,9 @@ def add(ctx, machine: str, repo: str, job: str, extra: str = "",
         emit("warning: this entry targets another machine; the queue belongs to the "
              "execution host (new submits use handoff)")
 
-    with _mutation(ctx, "queue another job") as store:
+    # Enqueue must work while the host is draining, so it does not take the
+    # scheduler lock; the scheduler's merge_save() adopts this entry.
+    with _mutation(ctx, "queue another job", allow_scheduler=True) as store:
         if store is None:
             return 1
         cached = store.find_active_client(client_id)
@@ -240,32 +242,34 @@ def _lock_holder(ctx) -> str:
 
 
 @contextmanager
-def _mutation(ctx, action: str):
+def _mutation(ctx, action: str, *, allow_scheduler: bool = False):
     """Exclusive window for a queue write.
 
-    Sibling writers serialize on a dedicated mutex; the scheduler lock is then
-    held for the write itself, so a scheduler cannot start halfway through the
-    read-modify-write. The store is reloaded inside the window, so a mutation
-    always applies to the document as it is now rather than to a stale copy.
-    Yields the store, or None when a draining scheduler refuses the mutation.
+    Sibling writers serialize on a dedicated mutex. Unless ``allow_scheduler`` is
+    set, the scheduler lock is also held, so a draining scheduler refuses the
+    edit: the scheduler keeps its own view and cannot merge arbitrary edits.
+    Enqueue is different — it is the one mutation that must work while a host is
+    busy — so it skips the scheduler lock and relies on QueueStore.merge_save()
+    on the scheduler side.
     """
     store = ctx.queue
     mutex_path = store.path.with_name(store.path.name + ".write.lock")
     sched_path = store.path.with_name(store.path.name + ".lock")
     with ExitStack() as stack:
         stack.enter_context(lock.mutation_lock(mutex_path))
-        try:
-            stack.enter_context(lock.scheduler_lock(sched_path, label=False))
-        except lock.QueueLocked:
-            _say(f"a queue scheduler is running ({_lock_holder(ctx)}); refusing to {action}")
-            _say("it holds the queue in memory and rewrites the whole file on every change,")
-            _say("so an edit made now can be silently undone by its next save.")
-            _say("stop it first: systemctl --user stop machine-mgr-queue")
-            _say("the job it is running is detached and keeps running; pending entries stay pending")
-            yield None
-        else:
-            store.reload()
-            yield store
+        if not allow_scheduler:
+            try:
+                stack.enter_context(lock.scheduler_lock(sched_path, label=False))
+            except lock.QueueLocked:
+                _say(f"a queue scheduler is running ({_lock_holder(ctx)}); refusing to {action}")
+                _say("it holds the queue in memory and rewrites the whole file on every change,")
+                _say("so an edit made now can be silently undone by its next save.")
+                _say("stop it first: systemctl --user stop machine-mgr-queue")
+                _say("the job it is running is detached and keeps running; pending entries stay pending")
+                yield None
+                return
+        store.reload()
+        yield store
 
 
 def _resolve_selector(store, selector: str) -> list[QueueEntry]:

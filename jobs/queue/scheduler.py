@@ -45,6 +45,9 @@ def drain(ctx, store, poll: float = 60.0, once: bool = False) -> int:
             _say(f"queue drain started (poll {poll:.0f}s, lock {lock_path.name}); "
                  f"Ctrl-C stops the scheduler, the running job keeps going")
             while True:
+                # Pick up entries a controller enqueued while this scheduler ran;
+                # every save below merges rather than overwriting the document.
+                store.merge_from_disk()
                 for entry_id, status in reconcile(ctx, store, target_for, verbose=False):
                     _say(f"[{status}] {entry_id}")
                     if status == model.FAILED:
@@ -63,7 +66,7 @@ def drain(ctx, store, poll: float = 60.0, once: bool = False) -> int:
                     except (KeyError, RuntimeError) as exc:
                         entry.status = model.SKIPPED
                         entry.note = str(exc).strip("'")
-                        store.save()
+                        store.merge_save()
                         _say(f"[skipped] {entry.id}: {entry.note}")
                         continue
 
@@ -77,7 +80,7 @@ def drain(ctx, store, poll: float = 60.0, once: bool = False) -> int:
                     except RuntimeError as exc:
                         entry.status = model.SKIPPED
                         entry.note = str(exc)
-                        store.save()
+                        store.merge_save()
                         _say(f"[skipped] {entry.id}: {exc}")
                         continue
 
@@ -94,7 +97,7 @@ def drain(ctx, store, poll: float = 60.0, once: bool = False) -> int:
                         entry.note = str(exc)[:300]
                         entry.finished = _dt.datetime.now().astimezone() \
                             .isoformat(timespec="seconds")
-                        store.save()
+                        store.merge_save()
                         failures += 1
                         _say(f"[failed] {entry.id}: {entry.note}")
                         continue
@@ -106,7 +109,7 @@ def drain(ctx, store, poll: float = 60.0, once: bool = False) -> int:
                     entry.status = model.RUNNING
                     entry.run_id = run.id
                     entry.started = _dt.datetime.now().astimezone().isoformat(timespec="seconds")
-                    store.save()
+                    store.merge_save()
                     _say(f"[submitted] {entry.id} -> {run.id}")
                     _say(f"            log {run.run_dir}/log")
                     started = True
@@ -119,7 +122,7 @@ def drain(ctx, store, poll: float = 60.0, once: bool = False) -> int:
         _say(f"error: {exc}")
         return 2
     except KeyboardInterrupt:
-        store.save()
+        store.merge_save()
         _say("scheduler stopped; pending entries are preserved — "
              "`machine_mgr job queue run` resumes them")
         return 130

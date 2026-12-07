@@ -1,0 +1,28 @@
+# machine_mgr handoff ledger — controller-side record; the compute host owns its queue
+version: 1
+updated: '2026-12-07T19:20:57+00:00'
+submissions_count: 2
+submissions_sha256: 2640c5ffbd80ba808c9df32e007689a130daf75455bb043cd7b9c9a159b0c6cd
+submissions:
+- client_id: h66355d29d81d
+  machine: alienware-m15-r6
+  repo: bdp_benchmark
+  job: scripts/job_scripts/benchmark/metadrive_native_builtin_benchmark.yaml
+  entry_id: q07efbddb
+  run_id: 20261207-191932-benchmark-metadrive-native-builtin-bench-3222
+  expect_head: 890b0f4415cebc89495c676066554afe56401242
+  extra: --num_timesteps 20000
+  resume_from: ''
+  created: '2026-12-07T19:19:30+00:00'
+  status: running
+- client_id: hcc74d6d99362
+  machine: alienware-m15-r6
+  repo: bdp_benchmark
+  job: scripts/job_scripts/benchmark/metadrive_native_builtin_benchmark.yaml
+  entry_id: q50d444b3
+  run_id: ''
+  expect_head: 890b0f4415cebc89495c676066554afe56401242
+  extra: --num_timesteps 20000
+  resume_from: ''
+  created: '2026-12-07T19:20:57+00:00'
+  status: pending

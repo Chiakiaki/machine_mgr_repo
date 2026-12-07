@@ -119,12 +119,12 @@ def test_other_mutators_refuse_while_a_scheduler_drains(tmp_path, monkeypatch):
                             jobs=["scripts/job_scripts/a.yaml", "scripts/job_scripts/b.yaml",
                                   "scripts/job_scripts/ext.yaml"]))
     with scheduler_lock(tmp_path / "queue.yaml.lock"):
+        # enqueue must work while the host is busy; the scheduler merges it
         assert qcmd.add(ctx, "alienware-m17", "bdp_benchmark",
-                        "scripts/job_scripts/a.yaml") == 1
+                        "scripts/job_scripts/a.yaml") == 0
         assert qcmd.retry(ctx, a.id) == 1
         assert qcmd.clear(ctx) == 1
-    # nothing was written underneath the scheduler
-    assert len(QueueStore(tmp_path / "queue.yaml").entries) == 3
+    assert len(QueueStore(tmp_path / "queue.yaml").entries) == 4
 
 
 def test_non_interactive_remove_requires_yes(tmp_path, monkeypatch):
@@ -261,3 +261,14 @@ def test_concurrent_adds_do_not_lose_an_entry(tmp_path, monkeypatch):
     entries = QueueStore(tmp_path / "queue.yaml").entries
     assert {e.job for e in entries} == {
         "scripts/job_scripts/a.yaml", "scripts/job_scripts/b.yaml"}
+
+
+def test_merge_save_keeps_entries_added_by_another_process(tmp_path):
+    """The long-lived scheduler must not overwrite an entry added meanwhile."""
+    path = tmp_path / "queue.yaml"
+    scheduler = QueueStore(path)          # loaded before the external add
+    other = QueueStore(path)
+    other.add(_entry(job="scripts/job_scripts/external.yaml"))
+    scheduler.merge_save()
+    jobs = {e.job for e in QueueStore(path).entries}
+    assert "scripts/job_scripts/external.yaml" in jobs
