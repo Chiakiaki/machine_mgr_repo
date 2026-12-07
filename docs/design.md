@@ -242,10 +242,13 @@ of every scheduler pass and on `queue list --refresh`.
 the scheduler; the job already running continues on the target, and pending
 entries stay pending for the next run.
 
-`--detach` starts the scheduler in a transient **systemd user unit**, which is
-independent of the launching shell's cgroup; `setsid` is only the fallback, and
-the command says so when it is used. `queue status` reports lock holder, unit
-state and counts, and prints the resume command when the scheduler is gone.
+The scheduler runs on the host that owns the queue, so a batch keeps draining
+when the controller sleeps or restarts. `--detach` starts it in a transient
+**systemd user unit**, independent of the launching shell's cgroup; `setsid` is
+only the fallback. `queue service install` writes a boot-persistent user unit
+(with `KillMode=process`), and `queue run --detach` prefers that unit so a
+rebooted compute host resumes with the same command. `queue status` reports lock
+holder, unit state and counts.
 
 ### 5.4 Failure model
 
@@ -258,6 +261,10 @@ state and counts, and prints the resume command when the scheduler is gone.
 | Machine unreachable | entry left as-is with a note; nothing is guessed |
 | Controller dies between remote start and local save | entry stays `pending`; `max_parallel` prevents a concurrent duplicate, worst case is one redundant serial re-run |
 | Scheduler killed with its session | `systemd-run` unit survives; if not, restart + reconcile |
+| Handoff target unreachable | nothing is enqueued anywhere; the controller reports the error |
+| Controller dies after handoff | the target's queue and scheduler continue; the controller ledger may lack the run id until a later status lookup |
+| New entry while the host is busy | accepted: enqueue skips the scheduler lock, and the scheduler merges the document instead of overwriting it |
+| Controller edits a remote queue file directly | never happens: submission invokes the target's own `queue add`, the only writer |
 | Queue mutated while a scheduler drains | refused by every mutator (`add`, `retry`, `remove`, `clear`): stop the scheduler first; a running job survives the stop |
 
 ### 5.5 Resume
@@ -269,16 +276,18 @@ puts a cancelled/failed entry back to `pending` without touching its history.
 
 ### 5.6 Mutating the queue
 
-`queue add`, `retry`, `remove` and `clear` all rewrite `data/queue.yaml` through
-the same atomic document write, and none of them is safe underneath a draining
-scheduler: the scheduler holds its own copy in memory and saves the whole
-document, so an edit made behind it can be silently undone. They therefore all
-refuse while the lock is held and say how to stop the scheduler — the running
-job survives that stop (`KillMode=process`).
+`retry`, `remove` and `clear` rewrite `data/queue.yaml` through the same atomic
+document write and refuse underneath a draining scheduler: the scheduler holds
+its own copy of those entries and cannot merge arbitrary edits (removing state
+it remembers would need tombstones). They say how to stop the scheduler — the
+running job survives that stop (`KillMode=process`).
 
-Every mutator runs inside one window: the write lock serialises peers, the
-scheduler lock excludes a draining scheduler, and `queue.yaml` is re-read before
-the write. `queue remove` deletes scheduling intent only. It accepts an entry id (a unique
+**Enqueue is the exception**, because queueing work while a host is busy is the
+point of a queue. `queue add` takes only the writer mutex and re-reads the
+document; the scheduler's saves go through `merge_save()`, which re-reads under
+the same mutex and adopts ids it has not seen, so an entry added during a drain
+is never overwritten. The drain loop also refreshes from disk before deciding it
+is empty. `queue remove` deletes scheduling intent only. It accepts an entry id (a unique
 prefix is enough), the `#number` printed by `queue list --pending`, or
 `--machine NAME` for one target's waiting entries; the queue is local intent
 even when the entries name a remote host. Running entries are skipped unless
@@ -286,6 +295,28 @@ even when the entries name a remote host. Running entries are skipped unless
 `preflight` still blocks a duplicate run because it reads run directories, not
 the queue. `--yes` is required when stdin is not a terminal, and `--dry-run`
 prints the selection without writing.
+
+### 5.7 Handoff, ownership and aggregation
+
+Queues are per host, and the queue file belongs to the host that executes the
+jobs. A controller submits by invoking that host's own `machine_mgr job queue add
+self …` over SSH: the target process is the only writer, so concurrent
+controllers serialise on its writer lock rather than racing a shared file.
+`--direct` keeps the old behaviour (launch over SSH immediately) for debugging.
+
+Each handoff carries a `client_id` (idempotent retries) and the commit the
+controller expects (`expect_head`); the target refuses an entry when its
+checkout differs, so reproducibility is enforced where the code will run. The
+controller records what it handed off in `data/submissions.yaml` — atomic writes
+and its own lock — which is a ledger, not a second queue: deleting it loses no
+scheduling state. It lets a restarted controller route `host:run` references and
+shows work given to a host that is currently unreachable.
+
+Because runs are recorded by the host that executed them, `job status --all`
+fans out to every visible machine's `job status --json` (concurrently, with a
+timeout) and merges the results; an unreachable host is reported, not hidden.
+Logs, cancellation and artifact fetch accept `host:run` and route to the owning
+host; a bare run id is resolved locally first and then through the ledger.
 
 ## 6. Inventory distribution
 

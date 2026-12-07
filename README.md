@@ -140,9 +140,15 @@ descriptor (schema in [docs/job-contract.md](docs/job-contract.md)) and
 ./machine_mgr job submit alienware-m17 bdp_benchmark scripts/job_scripts/highway_native_builtin_benchmark.yaml
 ./machine_mgr job submit alienware-m17 bdp_benchmark <job> --extra "--num_timesteps 160"
 ./machine_mgr job submit alienware-m17 bdp_benchmark <job> --dry-run   # print the script only
-./machine_mgr job status                               # every known run
+./machine_mgr job submit alienware-m17 bdp_benchmark <job> --wait      # wait for the run id
+./machine_mgr job submit alienware-m17 bdp_benchmark <job> --direct    # launch now via SSH (old path)
+./machine_mgr job submit self bdp_benchmark <job>                     # this host, no SSH
+./machine_mgr job status                               # known runs on this host
+./machine_mgr job status --all                         # merged status of every visible host
+./machine_mgr job status --all --pending                # ... including each host's waiting queue
 ./machine_mgr job logs   <run-id> -n 50
-./machine_mgr job cancel <run-id>
+./machine_mgr job logs   alienware-m17:<run-id> -n 50   # a run owned by another host
+./machine_mgr job cancel alienware-m17:<run-id>
 ./machine_mgr job fetch  <run-id> --artifact logs
 ./machine_mgr job fetch  <run-id> --artifact logs --path logs/benchmark/<run-name>  # one run only
 ./machine_mgr job sync   alienware-m17 bdp_benchmark   # target git pull --ff-only
@@ -150,14 +156,31 @@ descriptor (schema in [docs/job-contract.md](docs/job-contract.md)) and
 ./machine_mgr env  verify alienware-m17 bdp_benchmark
 ```
 
-### Batches: `job queue`
+### Handoff: where the queue lives
+
+The queue belongs to the machine that runs the job, not to the controller. For a
+remote target, `job submit` **hands the job off**: it asks that host's own
+`machine_mgr` to enqueue for itself (`job queue add self …`) and ensures its
+scheduler is running. The controller never edits a remote queue file, so the
+execution host is its only writer and several controllers can submit safely —
+the target's write lock serialises them. The entry records the controller's
+`client_id` (idempotent retries) and the commit it expects (`expect_head`);
+the handoff is remembered in `data/submissions.yaml` so status/logs can still be
+routed after a controller restart. `--direct` skips the queue and launches over
+SSH as before; a local/self target always launches directly.
+
+### Batches: `job queue` (on the host that will run them)
 
 `job queue` runs many jobs **one at a time**, gated by the repo's
 `max_parallel` / `min_free_gpu_mem_gb` / `min_free_ram_gb`, so a long batch needs
-no babysitting:
+no babysitting. On a compute host, install its scheduler once so it also resumes
+after a reboot:
 
 ```bash
-./machine_mgr job queue add alienware-m17 bdp_benchmark <job>     # repeat for each job
+./machine_mgr job queue add self bdp_benchmark <job>              # this host's own queue
+./machine_mgr job queue add self bdp_benchmark <job> --json --expect-head <sha>
+./machine_mgr job queue service install --poll 30                 # boot-persistent scheduler
+./machine_mgr job queue add alienware-m17 bdp_benchmark <job>     # legacy: entry for another host
 ./machine_mgr job queue list
 ./machine_mgr job queue run --poll 120     # Ctrl-C is safe; rerun to resume
 ./machine_mgr job queue run --dry-run      # plan only: readiness, no submission
