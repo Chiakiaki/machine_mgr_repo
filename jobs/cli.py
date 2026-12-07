@@ -244,6 +244,9 @@ def cmd_status(ctx, run_id: str | None, machine: str | None, limit: int = 12,
             if item["error"]:
                 print(f"  {item['machine'][:20]:20s} unreachable: {item['error'][:70]}")
                 continue
+            if not item["runs"] and not item["pending"]:
+                print(f"  {item['machine'][:20]:20s} no runs recorded")
+                continue
             for entry in item["pending"]:
                 print(f"  {item['machine'][:20]:20s} {entry.get('id', ''):34s} "
                       f"{job_id_for(entry.get('job', ''))[:30]:30s} {'pending':9s} -")
@@ -280,6 +283,11 @@ def cmd_status(ctx, run_id: str | None, machine: str | None, limit: int = 12,
                 pass
         ctx.runs.save()
     if not runs:
+        if json_output:
+            # Machine-readable callers (the aggregate fan-out) treat "no runs"
+            # as an empty list, not a failure.
+            print("[]")
+            return 0
         return fail("no runs recorded yet")
     if json_output:
         print(json.dumps([run.to_dict() for run in runs]))
