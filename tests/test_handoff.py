@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from jobs import aggregate, handoff
 from jobs.queue import commands as qcmd
 from jobs.queue.store import QueueStore
-from jobs.submissions import SubmissionStore
+from jobs.submissions import Submission, SubmissionStore
 
 
 class ScriptedRemote:
@@ -187,3 +187,14 @@ def test_service_unit_keeps_jobs_alive_on_stop():
     assert "KillMode=process" in text
     assert "--poll 30" in text
     assert "WantedBy=default.target" in text
+
+
+def test_entry_hint_explains_a_queue_entry_without_run_id(tmp_path):
+    from jobs import cli as job_cli
+    ctx = FakeCtx(tmp_path)
+    ctx.submissions.add(Submission(client_id="c1", machine="host-b", repo="r",
+                                   job="j.yaml", entry_id="q1"))
+    hint = job_cli._entry_hint(ctx, "q1")
+    assert "queue entry on host-b" in hint
+    assert "no run id yet" in hint
+    assert job_cli._entry_hint(ctx, "q2") == ""

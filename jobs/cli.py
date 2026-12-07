@@ -190,8 +190,10 @@ def _submit_handoff(ctx, target, repo, job, *, extra, resume_from, dry_run,
         say(f"running  {record.machine}:{record.run_id}")
         say(f"follow   ./machine_mgr job logs {record.machine}:{record.run_id} -n 50")
     else:
-        say("waiting  the target's scheduler will start it; check with:")
-        say("         ./machine_mgr job status --all")
+        say("waiting  the target's scheduler will start it when the host is free")
+        say("note     this is a queue entry id; the run id is created later, on the target")
+        say("         find it: ./machine_mgr job status --all")
+        say("         or wait: pass --wait to submit")
     say(f"ledger   {record.client_id}")
     return 0
 
@@ -221,6 +223,18 @@ def _route(ctx, ref: str) -> tuple[str, str]:
             if sub.entry_id == ref and sub.run_id:
                 return sub.machine, sub.run_id
     return "", ref
+
+
+def _entry_hint(ctx, ref: str) -> str:
+    """Explain a queue entry used where a run id is required."""
+    ledger = getattr(ctx, "submissions", None)
+    if ledger is None:
+        return ""
+    for sub in ledger.all():
+        if sub.entry_id == ref and not sub.run_id:
+            return (f"{ref} is a queue entry on {sub.machine} and has no run id yet; "
+                    "run `machine_mgr job status --all` to find its host:run")
+    return ""
 
 
 def _remote_job_cli(target, *args: str, timeout: float = 120.0) -> tuple[int, str, str]:
@@ -272,7 +286,11 @@ def cmd_status(ctx, run_id: str | None, machine: str | None, limit: int = 12,
                                    if k in tracker.Run.__dataclass_fields__})
                     for row in json.loads(out or "[]")]
         else:
-            runs = [ctx.runs.get(run_id)]
+            try:
+                runs = [ctx.runs.get(run_id)]
+            except KeyError:
+                hint = _entry_hint(ctx, run_id)
+                return fail(hint or f"no run '{run_id}' on this host")
     else:
         runs = ctx.runs.recent(machine)[:limit]
         for run in runs:
@@ -315,7 +333,7 @@ def cmd_logs(ctx, run_id: str, lines: int = 40) -> int:
         run = ctx.runs.get(rid)
         target = target_for(ctx, run.machine)
     except (RuntimeError, KeyError) as exc:
-        return fail(str(exc).strip("'"))
+        return fail(_entry_hint(ctx, rid) or str(exc).strip("'"))
     print(tracker.logs(target.remote, run, lines))
     return 0
 
@@ -334,7 +352,7 @@ def cmd_cancel(ctx, run_id: str) -> int:
         run = ctx.runs.get(rid)
         target = target_for(ctx, run.machine)
     except (RuntimeError, KeyError) as exc:
-        return fail(str(exc).strip("'"))
+        return fail(_entry_hint(ctx, rid) or str(exc).strip("'"))
     say(tracker.cancel(target.remote, run))
     tracker.refresh(target.remote, run)
     ctx.runs.save()
@@ -361,7 +379,7 @@ def cmd_fetch(ctx, run_id: str, artifact: str, dest: str | None,
             target = target_for(ctx, run.machine)
         repo = catalog.resolve_repo(target.remote, target.project_root, run.repo)
     except (RuntimeError, KeyError) as exc:
-        return fail(str(exc).strip("'"))
+        return fail(_entry_hint(ctx, rid) or str(exc).strip("'"))
     spec = repo.descriptor.artifacts.get(artifact)
     if not spec:
         have = ", ".join(repo.descriptor.artifacts) or "none declared"
