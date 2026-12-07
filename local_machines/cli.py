@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import shutil
+import socket
 import sys
 from pathlib import Path
 
@@ -75,7 +76,34 @@ class Context:
         return discovery.scan(subnet=self.subnet, timeout=self.timeout, jobs=self.jobs,
                               use_cache=use_cache, cache=self.cache)
 
+    @property
+    def self_mac(self) -> str:
+        return discovery.self_mac()
+
+    def self_machine(self) -> Machine:
+        """This host's record, even when nobody registered it.
+
+        The overlay flag backend=local only exists after `self --register`, so a
+        fresh host would otherwise treat itself as a remote SSH target and ask
+        for credentials. Matching the interface MAC makes self-identification
+        independent of inventory state.
+        """
+        mac = self.self_mac
+        if mac:
+            existing = self.registry.get_by_mac(mac)
+            if existing:
+                return existing
+        host = socket.gethostname()
+        return Machine(mac=mac, name=host, hostname=host,
+                       project_root=self.local_project_root, backend="local")
+
+    def is_self(self, machine: Machine) -> bool:
+        return bool(machine.mac) and machine.mac == self.self_mac
+
     def resolve(self, identifier: str) -> Machine:
+        ident = identifier.strip().lower()
+        if ident in ("self", "me") or ident == socket.gethostname().lower():
+            return self.self_machine()
         return self.registry.find(identifier)
 
     def ip_of(self, machine: Machine) -> str | None:

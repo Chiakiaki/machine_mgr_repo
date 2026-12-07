@@ -35,7 +35,9 @@ class Target:
 
 def target_for(ctx, identifier: str, *, forward_agent: bool = False) -> Target:
     machine = ctx.resolve(identifier)
-    if machine.is_local:
+    # A machine whose MAC is this host's MAC is local even when the overlay has
+    # no backend flag (fresh host, imported inventory): never resolve ssh for it.
+    if machine.is_local or ctx.is_self(machine):
         backend = LocalBackend()
         try:
             machine.project_root = backend.resolve_path(machine.project_root or "~/project")

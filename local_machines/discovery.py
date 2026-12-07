@@ -154,6 +154,23 @@ def arp_table(dev: str | None = None) -> dict[str, str]:
     return entries
 
 
+_SELF_INFO: dict | None = None
+
+
+def self_machine_info() -> dict:
+    """Memoised self_machine(): a host's own identity is stable for a run, and
+    resolving it shells out to `ip`, which several commands call indirectly."""
+    global _SELF_INFO
+    if _SELF_INFO is None:
+        _SELF_INFO = self_machine()
+    return _SELF_INFO
+
+
+def self_mac() -> str:
+    """This host's LAN MAC, or "" when it cannot be determined."""
+    return self_machine_info().get("mac", "")
+
+
 def self_machine() -> dict:
     """Describe this host: MAC of the LAN interface, IP, hostname, OS.
 
