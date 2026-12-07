@@ -836,8 +836,12 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--all", action="store_true",
                    help="ask every visible machine for its own runs")
     q.add_argument("--json", action="store_true", help="print runs as JSON")
+    q.add_argument("--runs-only", action="store_true",
+                   help="hide queued entries (the old --all behaviour)")
+    q.add_argument("--state", choices=("all", "queued", "running", "finished"),
+                   default="all", help="show only one of the three job states")
     q.add_argument("--pending", action="store_true",
-                   help="with --all: also show each host's waiting queue entries")
+                   help="deprecated: queued entries are shown by default")
     q = jsub.add_parser("logs", help="tail a run log")
     q.add_argument("run_id")
     q.add_argument("-n", type=int, default=40)
@@ -952,7 +956,8 @@ def main(argv: list[str] | None = None) -> int:
             return job_cli.cmd_status(ctx, args.run_id, args.machine,
                                       json_output=getattr(args, "json", False),
                                       all_machines=getattr(args, "all", False),
-                                      include_pending=getattr(args, "pending", False))
+                                      runs_only=getattr(args, "runs_only", False),
+                                      state=getattr(args, "state", "all"))
         if cmd == "logs":
             return job_cli.cmd_logs(ctx, args.run_id, args.n)
         if cmd == "cancel":

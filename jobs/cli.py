@@ -243,27 +243,52 @@ def _remote_job_cli(target, *args: str, timeout: float = 120.0) -> tuple[int, st
     return target.remote.try_run(command, timeout=timeout)
 
 
+# The three states a user cares about: queued entries, running runs, and
+# everything that already ended (finished/failed/cancelled/lost all mean "done").
+QUEUED, RUNNING, FINISHED = "queued", "running", "finished"
+
+
+def _run_state(run) -> str:
+    status = run.get("status") if isinstance(run, dict) else getattr(run, "status", "")
+    return RUNNING if status == "running" else FINISHED
+
+
+def _wanted(state: str, runs_only: bool) -> tuple[bool, bool]:
+    """(include_runs, include_queued) for a --state selector."""
+    include_runs = state in ("all", RUNNING, FINISHED)
+    include_queued = not runs_only and state in ("all", QUEUED)
+    return include_runs, include_queued
+
+
 def cmd_status(ctx, run_id: str | None, machine: str | None, limit: int = 12,
                json_output: bool = False, all_machines: bool = False,
-               include_pending: bool = False) -> int:
+               runs_only: bool = False, state: str = "all") -> int:
     if all_machines:
         from . import aggregate
-        results = aggregate.collect(ctx, include_pending=include_pending)
+        include_runs, include_queued = _wanted(state, runs_only)
+        # Queued work is part of "status"; it is fetched by default and only
+        # --runs-only hides it (the pre-existing behaviour).
+        results = aggregate.collect(ctx, include_pending=include_queued)
+        for item in results:
+            item["pending"] = item["pending"] if include_queued else []
+            item["runs"] = ([run for run in item["runs"]
+                             if state == "all" or _run_state(run) == state]
+                            if include_runs else [])
         if json_output:
             print(json.dumps(results))
             return 0
-        print(f"\n  {'machine':20s} {'run id':34s} {'job':30s} {'status':9s} exit")
+        print(f"\n  {'machine':20s} {'run id / entry':34s} {'job':30s} {'status':9s} exit")
         print("  " + "-" * 100)
         for item in results:
             if item["error"]:
                 print(f"  {item['machine'][:20]:20s} unreachable: {item['error'][:70]}")
                 continue
             if not item["runs"] and not item["pending"]:
-                print(f"  {item['machine'][:20]:20s} no runs recorded")
+                print(f"  {item['machine'][:20]:20s} nothing matches")
                 continue
             for entry in item["pending"]:
                 print(f"  {item['machine'][:20]:20s} {entry.get('id', ''):34s} "
-                      f"{job_id_for(entry.get('job', ''))[:30]:30s} {'pending':9s} -")
+                      f"{job_id_for(entry.get('job', ''))[:30]:30s} {'queued':9s} -")
             for run in item["runs"][:limit]:
                 exit_txt = "-" if run.get("exit_code") is None else str(run.get("exit_code"))
                 print(f"  {item['machine'][:20]:20s} {run.get('id', ''):34s} "
@@ -271,6 +296,14 @@ def cmd_status(ctx, run_id: str | None, machine: str | None, limit: int = 12,
         print("\n  pass host:run to job logs/cancel/fetch for a run on another machine")
         return 0
 
+    include_runs, include_queued = _wanted(state, runs_only)
+    queued: list = []
+    if not run_id and include_queued:
+        # Rows before a run exists live in this host's queue; show them here as
+        # "queued" so the default view covers all three states.
+        queued = sorted(ctx.queue.pending(), key=lambda e: e.order)
+        if machine:
+            queued = [e for e in queued if e.machine == machine]
     runs = []
     if run_id:
         host, rid = _route(ctx, run_id)
@@ -291,8 +324,9 @@ def cmd_status(ctx, run_id: str | None, machine: str | None, limit: int = 12,
             except KeyError:
                 hint = _entry_hint(ctx, run_id)
                 return fail(hint or f"no run '{run_id}' on this host")
-    else:
-        runs = ctx.runs.recent(machine)[:limit]
+    elif include_runs:
+        runs = [run for run in ctx.runs.recent(machine)
+                if state == "all" or _run_state(run) == state][:limit]
         for run in runs:
             try:
                 target = target_for(ctx, run.machine or (machine or ""))
@@ -300,18 +334,24 @@ def cmd_status(ctx, run_id: str | None, machine: str | None, limit: int = 12,
             except (RuntimeError, KeyError):
                 pass
         ctx.runs.save()
-    if not runs:
+    if not runs and not queued:
         if json_output:
             # Machine-readable callers (the aggregate fan-out) treat "no runs"
             # as an empty list, not a failure.
             print("[]")
             return 0
-        return fail("no runs recorded yet")
+        return fail("nothing recorded yet")
     if json_output:
+        # Per-host JSON stays a runs list: the aggregate fan-out consumes it and
+        # combines it with each host's queue. Queued rows are a table feature
+        # locally; --all --json carries them in pending[].
         print(json.dumps([run.to_dict() for run in runs]))
         return 0
-    print(f"\n  {'run id':34s} {'machine':16s} {'job':30s} {'status':9s} exit")
+    print(f"\n  {'run id / entry':34s} {'machine':16s} {'job':30s} {'status':9s} exit")
     print("  " + "-" * 96)
+    for entry in queued:
+        print(f"  {entry.id:34s} {entry.machine[:16]:16s} {job_id_for(entry.job)[:30]:30s} "
+              f"{'queued':9s} -")
     for run in runs:
         exit_txt = "-" if run.exit_code is None else str(run.exit_code)
         print(f"  {run.id:34s} {run.machine[:16]:16s} {job_id_for(run.job)[:30]:30s} "

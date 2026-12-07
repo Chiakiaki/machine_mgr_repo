@@ -143,9 +143,12 @@ descriptor (schema in [docs/job-contract.md](docs/job-contract.md)) and
 ./machine_mgr job submit alienware-m17 bdp_benchmark <job> --wait      # wait for the run id
 ./machine_mgr job submit alienware-m17 bdp_benchmark <job> --direct    # launch now via SSH (old path)
 ./machine_mgr job submit self bdp_benchmark <job>                     # this host, no SSH
-./machine_mgr job status                               # known runs on this host
-./machine_mgr job status --all                         # merged status of every visible host
-./machine_mgr job status --all --pending                # ... including each host's waiting queue
+./machine_mgr job status                               # this host: queued + running + finished
+./machine_mgr job status --runs-only                   # hide queued entries
+./machine_mgr job status --state queued|running|finished
+./machine_mgr job status --all                         # every visible host, all three states
+./machine_mgr job status --all --runs-only             # runs only, as before
+./machine_mgr job status --all --json                  # runs[] + pending[] per host
 ./machine_mgr job logs   <run-id> -n 50
 ./machine_mgr job logs   alienware-m17:<run-id> -n 50   # a run owned by another host
 ./machine_mgr job cancel alienware-m17:<run-id>

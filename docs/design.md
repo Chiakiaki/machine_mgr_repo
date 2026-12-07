@@ -315,6 +315,12 @@ shows work given to a host that is currently unreachable.
 Because runs are recorded by the host that executed them, `job status --all`
 fans out to every visible machine's `job status --json` (concurrently, with a
 timeout) and merges the results; an unreachable host is reported, not hidden.
+The view has three states — queued (a pending queue entry, shown by its entry
+id), running, and finished (anything that already ended). Queued work is
+included by default, `--runs-only` restores the older runs-only view, and
+`--state` narrows to one state. A per-host JSON response stays a runs list
+because the fan-out combines it with that host's queue; `--all --json` carries
+queued entries in each host's `pending[]`.
 Logs, cancellation and artifact fetch accept `host:run` and route to the owning
 host; a bare run id is resolved locally first and then through the ledger.
 
