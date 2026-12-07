@@ -78,6 +78,13 @@ class QueueStore:
             raise KeyError(f"no queue entry matches '{entry_id}'")
         raise KeyError(f"ambiguous entry id '{entry_id}'")
 
+    def find_active_client(self, client_id: str) -> QueueEntry | None:
+        """Existing active entry for a controller-supplied idempotency key."""
+        if not client_id:
+            return None
+        return next((e for e in self.entries
+                     if e.client_id == client_id and e.status in ACTIVE), None)
+
     def pending(self) -> list[QueueEntry]:
         return [e for e in sorted(self.entries, key=lambda e: e.order) if e.status == PENDING]
 

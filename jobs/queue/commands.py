@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import subprocess
 import sys
@@ -26,15 +27,35 @@ def _short(text: str, width: int) -> str:
     return text if len(text) <= width else "…" + text[-(width - 1):]
 
 
+def _same_commit(expected: str, actual: str) -> bool:
+    if not expected or not actual:
+        return False
+    return (actual.startswith(expected[:7]) or expected.startswith(actual[:7]))
+
+
 def add(ctx, machine: str, repo: str, job: str, extra: str = "",
-        resume_from: str = "", allow_duplicate: bool = False) -> int:
+        resume_from: str = "", allow_duplicate: bool = False,
+        self_machine: bool = False, expect_head: str = "",
+        client_id: str = "", json_output: bool = False) -> int:
+    """Enqueue a job for the host that will run it.
+
+    This is the only writer of the local queue file: a controller reaches it over
+    SSH with ``--self``, so the queue is owned by the execution host and no remote
+    file is edited directly. ``client_id`` makes a repeated handoff idempotent and
+    ``expect_head`` pins the git commit the controller expects here.
+    """
+    def emit(msg: str) -> None:
+        print(f"  {msg}", file=sys.stderr if json_output else sys.stdout, flush=True)
+
+    if self_machine or machine.strip().lower() in ("self", "me"):
+        machine = ctx.self_machine().display
     # Validate first (this can hit the network); the window is taken only for
     # the write. Enqueuing a typo would otherwise fail hours later.
     try:
         target = target_for(ctx, machine)
         repo_ref = catalog.resolve_repo(target.remote, target.project_root, repo)
     except (KeyError, RuntimeError) as exc:
-        _say(f"error: {str(exc).strip(chr(39))}")
+        emit(f"error: {str(exc).strip(chr(39))}")
         return 1
     if job not in repo_ref.jobs:
         matches = [j for j in repo_ref.jobs if j.endswith(job) or job in j]
@@ -42,33 +63,70 @@ def add(ctx, machine: str, repo: str, job: str, extra: str = "",
             job = matches[0]
         else:
             hint = "\n      ".join(matches[:8] or repo_ref.jobs[:8])
-            _say(f"error: '{job}' is not a job in {repo_ref.name}. Candidates:\n      {hint}")
+            emit(f"error: '{job}' is not a job in {repo_ref.name}. Candidates:\n      {hint}")
             return 1
+
+    if expect_head:
+        actual = target.remote.git_head(repo_ref.path)
+        if not _same_commit(expect_head, actual):
+            emit(f"error: expected commit {expect_head[:12]} but this host has "
+                 f"{actual or 'no git checkout'} in {repo_ref.path}")
+            emit("hint: sync the repo here first, or hand off with the host's commit")
+            return 2
+
+    target_machine = getattr(target, "machine", None)
+    if not (target_machine is not None
+            and getattr(ctx, "is_self", lambda m: False)(target_machine)):
+        # Soft migration: old controller-owned entries still work, but a queue
+        # entry belongs to the host that executes it; new submissions are handed
+        # off to that host's own machine_mgr instead.
+        emit("warning: this entry targets another machine; the queue belongs to the "
+             "execution host (new submits use handoff)")
 
     with _mutation(ctx, "queue another job") as store:
         if store is None:
             return 1
-        entry = QueueEntry(machine=machine, repo=repo_ref.name, job=job,
-                           extra=extra, resume_from=resume_from)
-        stored = store.add(entry, allow_duplicate=allow_duplicate)
-        if stored.id != entry.id:
-            _say(f"already queued as {stored.id} ({stored.status}); skipped")
-            return 0
-        _say(f"queued {stored.id} [#{stored.order}] {repo}:{job}")
-        if extra:
-            _say(f"extra: {extra}")
-        if resume_from:
-            _say(f"resume from run {resume_from}")
+        cached = store.find_active_client(client_id)
+        if cached is not None:
+            entry, duplicate = cached, True
+        else:
+            entry = QueueEntry(machine=machine, repo=repo_ref.name, job=job,
+                               extra=extra, resume_from=resume_from,
+                               client_id=client_id, expect_head=expect_head)
+            stored = store.add(entry, allow_duplicate=allow_duplicate)
+            duplicate = stored.id != entry.id
+            entry = stored
+        if json_output:
+            print(json.dumps({"id": entry.id, "order": entry.order,
+                              "machine": entry.machine, "repo": repo_ref.name,
+                              "job": job, "status": entry.status,
+                              "client_id": entry.client_id,
+                              "expect_head": entry.expect_head}), flush=True)
+        elif duplicate:
+            emit(f"already queued as {entry.id} ({entry.status}); skipped")
+        else:
+            emit(f"queued {entry.id} [#{entry.order}] {repo}:{job}")
+            if extra:
+                emit(f"extra: {extra}")
+            if resume_from:
+                emit(f"resume from run {resume_from}")
     return 0
 
 
-def list_entries(ctx, refresh: bool = False, only_pending: bool = False) -> int:
+def list_entries(ctx, refresh: bool = False, only_pending: bool = False,
+                 json_output: bool = False) -> int:
     store = ctx.queue
     if refresh:
         from .reconcile import reconcile
         for entry_id, status in reconcile(ctx, store, target_for, verbose=True):
             _say(f"[{status}] {entry_id}")
     entries = sorted(store.entries, key=lambda e: e.order)
+    if json_output:
+        from dataclasses import asdict
+        if only_pending:
+            entries = [e for e in entries if e.status == model.PENDING]
+        print(json.dumps([asdict(e) for e in entries]), flush=True)
+        return 0
     if only_pending:
         entries = [e for e in entries if e.status == model.PENDING]
     if not entries:
@@ -319,13 +377,30 @@ def run(ctx, poll: float = 60.0, once: bool = False, dry_run: bool = False,
 
 
 def detach_scheduler(ctx, poll: float) -> int:
-    """Run the scheduler outside this ssh/shell session.
+    """Run the scheduler outside this ssh/shell session, idempotently.
 
-    A plain `setsid nohup` still dies when the launching session's cgroup is
-    torn down (observed: systemd stopped the dsh subprocess scope and took the
-    scheduler with it, while the remote job kept training). A transient user
-    unit is independent of that scope.
+    Handoff calls this on every submit; an already-running scheduler is the
+    normal case, not an error.
     """
+    alive, holder = _scheduler_alive(ctx)
+    if alive:
+        _say(f"scheduler already running ({holder})")
+        return 0
+
+    # A plain `setsid nohup` still dies when the launching session's cgroup is
+    # torn down (observed: systemd stopped the dsh subprocess scope and took the
+    # scheduler with it, while the remote job kept training). A transient user
+    # unit is independent of that scope.
+    unit_file = Path.home() / ".config" / "systemd" / "user" / f"{UNIT}.service"
+    if unit_file.exists():
+        proc = subprocess.run(["systemctl", "--user", "start", f"{UNIT}.service"],
+                              capture_output=True, text=True)
+        if proc.returncode == 0:
+            _say(f"scheduler started via persistent unit {UNIT}.service")
+            return 0
+        _say(f"warning: could not start {UNIT}.service: "
+             f"{(proc.stderr or proc.stdout).strip()[:120]}")
+
     log = Path.home() / ".cache" / "machine_mgr-queue.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     inner = (f"exec ./machine_mgr job queue run --poll {poll:g} "
@@ -395,3 +470,65 @@ def status(ctx) -> int:
     for warning in store.warnings:
         _say(f"warning: {warning}")
     return 0 if alive or not pending else 1
+
+
+def service_unit_text(poll: float, mgr: str, workdir: str) -> str:
+    """A boot-persistent user unit; KillMode=process so stopping it keeps the job."""
+    return (
+        "[Unit]\n"
+        "Description=machine_mgr job queue scheduler\n"
+        "After=network-online.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"WorkingDirectory={workdir}\n"
+        f"ExecStart={mgr} job queue run --poll {poll:g}\n"
+        "Restart=on-failure\n"
+        "RestartSec=5\n"
+        "KillMode=process\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+def service(ctx, action: str, poll: float = 60.0) -> int:
+    """Install/remove/status a persistent user unit for this host's queue.
+
+    The transient `queue run --detach` unit dies with a reboot; compute hosts
+    that must resume their queue unattended want a real unit instead.
+    """
+    unit_dir = Path.home() / ".config" / "systemd" / "user"
+    unit_file = unit_dir / f"{UNIT}.service"
+    mgr = str(REPO_ROOT / "machine_mgr")
+    if action == "install":
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        unit_file.write_text(service_unit_text(poll, mgr, str(REPO_ROOT)))
+        # A transient unit with the same name would collide; with KillMode=process
+        # stopping it leaves a running job alone.
+        subprocess.run(["systemctl", "--user", "stop", UNIT],
+                       capture_output=True, text=True)
+        for args in (["systemctl", "--user", "daemon-reload"],
+                     ["systemctl", "--user", "enable", "--now", f"{UNIT}.service"]):
+            proc = subprocess.run(args, capture_output=True, text=True)
+            if proc.returncode != 0:
+                _say(f"error: {' '.join(args)}: {(proc.stderr or proc.stdout).strip()[:160]}")
+                return 1
+        _say(f"installed {unit_file}")
+        _say(f"status: systemctl --user status {UNIT}")
+        return 0
+    if action == "uninstall":
+        subprocess.run(["systemctl", "--user", "disable", "--now", f"{UNIT}.service"],
+                       capture_output=True, text=True)
+        if unit_file.exists():
+            unit_file.unlink()
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, text=True)
+        _say("removed the persistent queue unit")
+        return 0
+    if action == "status":
+        proc = subprocess.run(["systemctl", "--user", "is-active", UNIT],
+                              capture_output=True, text=True)
+        _say(f"unit {UNIT}: {proc.stdout.strip() or 'unknown'}")
+        alive, holder = _scheduler_alive(ctx)
+        _say(f"scheduler: {'running (' + holder + ')' if alive else 'not running'}")
+        return 0
+    _say("error: action must be install, uninstall or status")
+    return 1

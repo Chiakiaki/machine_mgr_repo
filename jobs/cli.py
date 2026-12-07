@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shlex
 import sys
 from pathlib import Path
@@ -69,18 +70,14 @@ def cmd_list(ctx, machine: str, repo_name: str | None, group: str | None) -> int
 
 def cmd_submit(ctx, machine: str, repo_name: str, job: str, *, extra: str = "",
                dry_run: bool = False, allow_head_mismatch: bool = False,
-               force: bool = False, resume_from: str = "") -> int:
+               force: bool = False, resume_from: str = "",
+               direct: bool = False, wait: bool = False,
+               wait_timeout: float = 0.0) -> int:
     try:
         target = target_for(ctx, machine)
         repo = catalog.resolve_repo(target.remote, target.project_root, repo_name)
     except (RuntimeError, KeyError) as exc:
         return fail(str(exc).strip("'"))
-
-    if resume_from:
-        try:
-            extra = with_resume(ctx, machine, resume_from, extra)
-        except RuntimeError as exc:
-            return fail(str(exc))
 
     if job not in repo.jobs:
         matches = [j for j in repo.jobs if j.endswith(job) or job in j]
@@ -89,6 +86,21 @@ def cmd_submit(ctx, machine: str, repo_name: str, job: str, *, extra: str = "",
         else:
             hint = "\n    ".join(matches[:10]) if matches else "\n    ".join(repo.jobs[:10])
             return fail(f"job '{job}' not found in {repo.name}. Candidates:\n    {hint}")
+
+    # Handoff is the default for a remote host: its own machine_mgr owns the
+    # queue, so the controller never writes another machine's queue file.
+    use_handoff = not direct and not target.is_local
+    if use_handoff:
+        return _submit_handoff(ctx, target, repo, job, extra=extra,
+                               resume_from=resume_from, dry_run=dry_run,
+                               allow_head_mismatch=allow_head_mismatch,
+                               force=force, wait=wait, wait_timeout=wait_timeout)
+
+    if resume_from:
+        try:
+            extra = with_resume(ctx, machine, resume_from, extra)
+        except RuntimeError as exc:
+            return fail(str(exc))
 
     descriptor = repo.descriptor
     local_repo = local_repo_path(ctx, repo.name)
@@ -133,28 +145,166 @@ def cmd_submit(ctx, machine: str, repo_name: str, job: str, *, extra: str = "",
     return 0
 
 
-def cmd_status(ctx, run_id: str | None, machine: str | None, limit: int = 12) -> int:
-    runs = [ctx.runs.get(run_id)] if run_id else ctx.runs.recent(machine)[:limit]
+def _submit_handoff(ctx, target, repo, job, *, extra, resume_from, dry_run,
+                    allow_head_mismatch, force, wait, wait_timeout) -> int:
+    from .handoff import _enqueue_args, machine_mgr_command
+
+    local_repo = local_repo_path(ctx, repo.name)
+    expect_head = ""
+    if local_repo:
+        from .preflight import local_git_state
+        expect_head = (local_git_state(local_repo) or {}).get("head", "") or ""
+        issues = preflight.git_issues(local_repo, target.remote, repo.path, repo.descriptor)
+        errors = [i for i in issues if i.level == preflight.ERROR]
+        if allow_head_mismatch:
+            errors = [i for i in errors if "HEAD mismatch" not in i.message]
+        for issue in issues:
+            print(f"  {issue}")
+        if errors and not force:
+            return fail("preflight failed (use --force to override, --allow-head-mismatch for git only)")
+    elif not allow_head_mismatch:
+        return fail(f"no local checkout of {repo.name} to pin a commit; "
+                    "pass --allow-head-mismatch to hand off without a pin")
+
+    if dry_run:
+        mgr = machine_mgr_command(target)
+        args = _enqueue_args(mgr, repo.name, job, "h<client-id>",
+                             expect_head=expect_head, extra=extra,
+                             resume_from=resume_from)
+        say(f"dry run on {target.machine.display}:")
+        print("  " + " ".join(shlex.quote(a) for a in args))
+        return 0
+
+    from .handoff import handoff
+    try:
+        record = handoff(ctx, target.machine.display, repo.name, job, extra=extra,
+                         resume_from=resume_from, expect_head=expect_head,
+                         allow_head_mismatch=allow_head_mismatch, wait=wait,
+                         wait_timeout=wait_timeout)
+    except RuntimeError as exc:
+        return fail(str(exc))
+
+    print(f"\n  queued on {record.machine} as {record.entry_id}")
+    say(f"repo     {record.repo}:{record.job}")
+    if record.run_id:
+        say(f"running  {record.machine}:{record.run_id}")
+        say(f"follow   ./machine_mgr job logs {record.machine}:{record.run_id} -n 50")
+    else:
+        say("waiting  the target's scheduler will start it; check with:")
+        say("         ./machine_mgr job status --all")
+    say(f"ledger   {record.client_id}")
+    return 0
+
+
+def _route(ctx, ref: str) -> tuple[str, str]:
+    """Resolve a run reference to (host, run id).
+
+    Runs live in the registry of the host that executed them, so a bare id is
+    looked up locally first and then through the handoff ledger. ``host:run``
+    always works, including before the target has been polled.
+    """
+    if ":" in ref:
+        machine, run_id = ref.split(":", 1)
+        if machine and run_id:
+            return machine, run_id
+    try:
+        ctx.runs.get(ref)
+        return "", ref
+    except KeyError:
+        pass
+    ledger = getattr(ctx, "submissions", None)
+    if ledger is not None:
+        record = ledger.by_run(ref)
+        if record is not None:
+            return record.machine, ref
+        for sub in ledger.all():
+            if sub.entry_id == ref and sub.run_id:
+                return sub.machine, sub.run_id
+    return "", ref
+
+
+def _remote_job_cli(target, *args: str, timeout: float = 120.0) -> tuple[int, str, str]:
+    from .handoff import machine_mgr_command
+    command = " ".join(shlex.quote(part) for part in (machine_mgr_command(target), *args))
+    return target.remote.try_run(command, timeout=timeout)
+
+
+def cmd_status(ctx, run_id: str | None, machine: str | None, limit: int = 12,
+               json_output: bool = False, all_machines: bool = False,
+               include_pending: bool = False) -> int:
+    if all_machines:
+        from . import aggregate
+        results = aggregate.collect(ctx, include_pending=include_pending)
+        if json_output:
+            print(json.dumps(results))
+            return 0
+        print(f"\n  {'machine':20s} {'run id':34s} {'job':30s} {'status':9s} exit")
+        print("  " + "-" * 100)
+        for item in results:
+            if item["error"]:
+                print(f"  {item['machine'][:20]:20s} unreachable: {item['error'][:70]}")
+                continue
+            for entry in item["pending"]:
+                print(f"  {item['machine'][:20]:20s} {entry.get('id', ''):34s} "
+                      f"{job_id_for(entry.get('job', ''))[:30]:30s} {'pending':9s} -")
+            for run in item["runs"][:limit]:
+                exit_txt = "-" if run.get("exit_code") is None else str(run.get("exit_code"))
+                print(f"  {item['machine'][:20]:20s} {run.get('id', ''):34s} "
+                      f"{job_id_for(run.get('job', ''))[:30]:30s} {run.get('status', ''):9s} {exit_txt}")
+        print("\n  pass host:run to job logs/cancel/fetch for a run on another machine")
+        return 0
+
+    runs = []
+    if run_id:
+        host, rid = _route(ctx, run_id)
+        if host:
+            try:
+                target = target_for(ctx, host)
+            except (RuntimeError, KeyError) as exc:
+                return fail(str(exc).strip("'"))
+            code, out, err = _remote_job_cli(target, "job", "status", rid, "--json")
+            if code != 0:
+                return fail((err or out).strip()[:160])
+            runs = [tracker.Run(**{k: v for k, v in row.items()
+                                   if k in tracker.Run.__dataclass_fields__})
+                    for row in json.loads(out or "[]")]
+        else:
+            runs = [ctx.runs.get(run_id)]
+    else:
+        runs = ctx.runs.recent(machine)[:limit]
+        for run in runs:
+            try:
+                target = target_for(ctx, run.machine or (machine or ""))
+                tracker.refresh(target.remote, run)
+            except (RuntimeError, KeyError):
+                pass
+        ctx.runs.save()
     if not runs:
         return fail("no runs recorded yet")
+    if json_output:
+        print(json.dumps([run.to_dict() for run in runs]))
+        return 0
     print(f"\n  {'run id':34s} {'machine':16s} {'job':30s} {'status':9s} exit")
     print("  " + "-" * 96)
     for run in runs:
-        try:
-            target = target_for(ctx, run.machine or (machine or ""))
-            tracker.refresh(target.remote, run)
-        except (RuntimeError, KeyError):
-            pass
         exit_txt = "-" if run.exit_code is None else str(run.exit_code)
-        job = job_id_for(run.job)[:30]
-        print(f"  {run.id:34s} {run.machine[:16]:16s} {job:30s} {run.status:9s} {exit_txt}")
-    ctx.runs.save()
+        print(f"  {run.id:34s} {run.machine[:16]:16s} {job_id_for(run.job)[:30]:30s} "
+              f"{run.status:9s} {exit_txt}")
     return 0
 
 
 def cmd_logs(ctx, run_id: str, lines: int = 40) -> int:
+    host, rid = _route(ctx, run_id)
+    if host:
+        try:
+            target = target_for(ctx, host)
+        except (RuntimeError, KeyError) as exc:
+            return fail(str(exc).strip("'"))
+        code, out, err = _remote_job_cli(target, "job", "logs", rid, "-n", str(lines))
+        print(out.rstrip() if out.strip() else err.strip())
+        return code
     try:
-        run = ctx.runs.get(run_id)
+        run = ctx.runs.get(rid)
         target = target_for(ctx, run.machine)
     except (RuntimeError, KeyError) as exc:
         return fail(str(exc).strip("'"))
@@ -163,8 +313,17 @@ def cmd_logs(ctx, run_id: str, lines: int = 40) -> int:
 
 
 def cmd_cancel(ctx, run_id: str) -> int:
+    host, rid = _route(ctx, run_id)
+    if host:
+        try:
+            target = target_for(ctx, host)
+        except (RuntimeError, KeyError) as exc:
+            return fail(str(exc).strip("'"))
+        code, out, err = _remote_job_cli(target, "job", "cancel", rid)
+        print((out or err).strip())
+        return code
     try:
-        run = ctx.runs.get(run_id)
+        run = ctx.runs.get(rid)
         target = target_for(ctx, run.machine)
     except (RuntimeError, KeyError) as exc:
         return fail(str(exc).strip("'"))
@@ -177,9 +336,21 @@ def cmd_cancel(ctx, run_id: str) -> int:
 
 def cmd_fetch(ctx, run_id: str, artifact: str, dest: str | None,
               paths: list[str] | None = None) -> int:
+    host, rid = _route(ctx, run_id)
     try:
-        run = ctx.runs.get(run_id)
-        target = target_for(ctx, run.machine)
+        if host:
+            target = target_for(ctx, host)
+            code, out, err = _remote_job_cli(target, "job", "status", rid, "--json")
+            if code != 0:
+                return fail((err or out).strip()[:160])
+            rows = json.loads(out or "[]")
+            if not rows:
+                return fail(f"run {rid} not found on {host}")
+            run = tracker.Run(**{k: v for k, v in rows[0].items()
+                                 if k in tracker.Run.__dataclass_fields__})
+        else:
+            run = ctx.runs.get(rid)
+            target = target_for(ctx, run.machine)
         repo = catalog.resolve_repo(target.remote, target.project_root, run.repo)
     except (RuntimeError, KeyError) as exc:
         return fail(str(exc).strip("'"))
@@ -187,8 +358,6 @@ def cmd_fetch(ctx, run_id: str, artifact: str, dest: str | None,
     if not spec:
         have = ", ".join(repo.descriptor.artifacts) or "none declared"
         return fail(f"artifact '{artifact}' not declared in {run.repo}.machine_mgr.yaml (have: {have})")
-    # --path overrides the descriptor's declared paths, so one run can be
-    # fetched without dragging the whole logs/benchmark tree along.
     wanted = paths or spec.paths
     out_dir = Path(dest) if dest else Path(ctx.data_dir) / "artifacts" / run.id
     try:
@@ -219,14 +388,19 @@ def cmd_sync(ctx, machine: str, repo_name: str) -> int:
 # ── queue (thin wrappers; implementation lives in jobs/queue/) ─────────────
 
 def cmd_queue_add(ctx, machine, repo_name, job, extra="", resume_from="",
-                  allow_duplicate=False) -> int:
+                  allow_duplicate=False, self_machine=False, expect_head="",
+                  client_id="", json_output=False) -> int:
     from .queue import commands as qcmd
-    return qcmd.add(ctx, machine, repo_name, job, extra, resume_from, allow_duplicate)
+    return qcmd.add(ctx, machine, repo_name, job, extra, resume_from,
+                    allow_duplicate, self_machine, expect_head, client_id,
+                    json_output)
 
 
-def cmd_queue_list(ctx, refresh: bool = False, only_pending: bool = False) -> int:
+def cmd_queue_list(ctx, refresh: bool = False, only_pending: bool = False,
+                   json_output: bool = False) -> int:
     from .queue import commands as qcmd
-    return qcmd.list_entries(ctx, refresh=refresh, only_pending=only_pending)
+    return qcmd.list_entries(ctx, refresh=refresh, only_pending=only_pending,
+                             json_output=json_output)
 
 
 def cmd_queue_retry(ctx, entry_id: str) -> int:
@@ -251,6 +425,11 @@ def cmd_queue_run(ctx, poll: float = 60.0, once: bool = False, dry_run: bool = F
                   detach: bool = False) -> int:
     from .queue import commands as qcmd
     return qcmd.run(ctx, poll=poll, once=once, dry_run=dry_run, detach=detach)
+
+
+def cmd_queue_service(ctx, action: str, poll: float = 60.0) -> int:
+    from .queue import commands as qcmd
+    return qcmd.service(ctx, action, poll)
 
 
 def cmd_queue_status(ctx) -> int:

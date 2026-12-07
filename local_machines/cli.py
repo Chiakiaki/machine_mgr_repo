@@ -13,6 +13,7 @@ from . import discovery, ssh_tools
 from .discovery import ScanCache, normalize_mac
 from .registry import Machine, Registry, slugify, unique_name
 from jobs.queue import QueueStore
+from jobs.submissions import SubmissionStore
 from jobs.tracker import RunStore
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -63,6 +64,8 @@ class Context:
         self.data_dir = Path(data_dir) if data_dir else DEFAULT_DATA_DIR
         self.runs = RunStore(self.data_dir / "jobs.yaml")
         self.queue = QueueStore(self.data_dir / "queue.yaml")
+        # Handoff ledger: what this controller handed to other hosts' queues.
+        self.submissions = SubmissionStore(self.data_dir / "submissions.yaml")
         self.local_project_root = str(local_project_root or DEFAULT_LOCAL_PROJECT)
         self.registry = Registry(manifest, REPO_ROOT / "inventory.yaml")
         self.credentials = ssh_tools.Credentials(DEFAULT_SECRETS)
@@ -513,6 +516,7 @@ MENU = [
     ("Forget a machine", "forget"),
     ("Submit a job on a machine…", "job-submit"),
     ("Remote job status", "job-status"),
+    ("All-machine job status", "job-status-all"),
     ("Tail a run log", "job-logs"),
     ("Cancel a run", "job-cancel"),
     ("Remove queued jobs…", "queue-remove"),
@@ -553,8 +557,11 @@ def _job_ctx():
 def _interactive_submit(ctx: Context) -> None:
     from jobs import catalog
     job_cli = _job_ctx()
-    machine = _pick_machine(ctx, require_ssh=True)
-    target = job_cli.target_for(ctx, machine.display)
+    labels = ["self (this machine)"] + [f"{m.display}  ({m.mac})" for m in ctx.registry.machines]
+    choice = _choose("machine", labels)
+    machine_name = (ctx.self_machine().display if choice.startswith("self")
+                    else ctx.registry.machines[labels.index(choice) - 1].display)
+    target = job_cli.target_for(ctx, machine_name)
     repos = catalog.find_repos(target.remote, target.project_root)
     if not repos:
         print("  no repo with a .machine_mgr.yaml on that machine")
@@ -574,11 +581,12 @@ def _interactive_submit(ctx: Context) -> None:
         return
     job = _choose(f"job ({len(jobs)} available)", jobs)
     extra = input("  extra arguments (empty = none): ").strip()
-    answer = input(f"  submit {repo_name}:{job} on {machine.display}? (y/N) ").strip().lower()
+    answer = input(f"  submit {repo_name}:{job} on {machine_name}? (y/N) ").strip().lower()
     if not answer.startswith("y"):
         print("  cancelled")
         return
-    job_cli.cmd_submit(ctx, machine.display, repo_name, job, extra=extra)
+    # Remote targets hand off to that host's own queue; self launches directly.
+    job_cli.cmd_submit(ctx, machine_name, repo_name, job, extra=extra)
 
 
 def _interactive_status(ctx: Context) -> None:
@@ -702,6 +710,8 @@ def interactive(ctx: Context) -> int:
                 _interactive_submit(ctx)
             elif action == "job-status":
                 _interactive_status(ctx)
+            elif action == "job-status-all":
+                _job_ctx().cmd_status(ctx, None, None, all_machines=True)
             elif action == "job-logs":
                 _interactive_logs(ctx)
             elif action == "job-cancel":
@@ -814,9 +824,20 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--allow-head-mismatch", action="store_true")
     q.add_argument("--force", action="store_true", help="ignore preflight errors")
     q.add_argument("--resume-from", default="", help="continue from a previous run's checkpoint")
-    q = jsub.add_parser("status", help="run status")
+    q.add_argument("--direct", action="store_true",
+                   help="launch directly instead of handing off to the target's queue")
+    q.add_argument("--wait", action="store_true",
+                   help="wait until the target starts the job and print its run id")
+    q.add_argument("--wait-timeout", type=float, default=0.0,
+                   help="with --wait: give up after this many seconds (0 = wait forever)")
+    q = jsub.add_parser("status", help="run status (local, host:run, or --all machines)")
     q.add_argument("run_id", nargs="?")
     q.add_argument("--machine")
+    q.add_argument("--all", action="store_true",
+                   help="ask every visible machine for its own runs")
+    q.add_argument("--json", action="store_true", help="print runs as JSON")
+    q.add_argument("--pending", action="store_true",
+                   help="with --all: also show each host's waiting queue entries")
     q = jsub.add_parser("logs", help="tail a run log")
     q.add_argument("run_id")
     q.add_argument("-n", type=int, default=40)
@@ -830,19 +851,29 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--dest")
     q = jsub.add_parser("queue", help="batch submissions that run one at a time")
     qsub = q.add_subparsers(dest="queue_command", required=True)
-    r = qsub.add_parser("add", help="enqueue a job")
-    r.add_argument("machine")
+    r = qsub.add_parser("add", help="enqueue a job (the queue belongs to this host)")
+    r.add_argument("machine", nargs="?", default="",
+                   help="target machine; 'self' (or --self) enqueues for this host")
     r.add_argument("repo")
     r.add_argument("job")
     r.add_argument("--extra", default="")
     r.add_argument("--resume-from", default="")
     r.add_argument("--allow-duplicate", action="store_true")
+    r.add_argument("--self", dest="self_machine", action="store_true",
+                   help="enqueue for this host without resolving SSH")
+    r.add_argument("--expect-head", default="",
+                   help="refuse unless this host has the given git commit")
+    r.add_argument("--client-id", default="",
+                   help="idempotency key: a repeat handoff returns the same entry")
+    r.add_argument("--json", action="store_true",
+                   help="print one JSON object (messages go to stderr)")
     r = qsub.add_parser("list", help="show the queue")
     r.add_argument("--refresh", action="store_true",
                    help="reconcile running entries with the target first")
     r.add_argument("--pending", action="store_true",
                    help="only entries that are waiting to run, with the numbers "
                         "`queue remove` accepts")
+    r.add_argument("--json", action="store_true", help="print entries as JSON")
     r = qsub.add_parser("run", help="drain the queue (one job at a time)")
     r.add_argument("--poll", type=float, default=60.0, help="seconds between checks")
     r.add_argument("--once", action="store_true", help="single scheduling pass, then exit")
@@ -861,6 +892,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="also delete entries marked running (does not stop the job)")
     r.add_argument("--yes", action="store_true", help="do not prompt for confirmation")
     r.add_argument("--dry-run", action="store_true", help="show what would be removed")
+    r = qsub.add_parser("service", help="boot-persistent scheduler unit on this host")
+    r.add_argument("action", choices=("install", "uninstall", "status"))
+    r.add_argument("--poll", type=float, default=60.0)
     r = qsub.add_parser("clear", help="drop finished entries")
     r.add_argument("--all", action="store_true", help="drop everything, including pending")
 
@@ -910,9 +944,15 @@ def main(argv: list[str] | None = None) -> int:
             return job_cli.cmd_submit(ctx, args.machine, args.repo, args.job,
                                       extra=args.extra, dry_run=args.dry_run,
                                       allow_head_mismatch=args.allow_head_mismatch,
-                                      force=args.force, resume_from=args.resume_from)
+                                      force=args.force, resume_from=args.resume_from,
+                                      direct=getattr(args, "direct", False),
+                                      wait=getattr(args, "wait", False),
+                                      wait_timeout=getattr(args, "wait_timeout", 0.0))
         if cmd == "status":
-            return job_cli.cmd_status(ctx, args.run_id, args.machine)
+            return job_cli.cmd_status(ctx, args.run_id, args.machine,
+                                      json_output=getattr(args, "json", False),
+                                      all_machines=getattr(args, "all", False),
+                                      include_pending=getattr(args, "pending", False))
         if cmd == "logs":
             return job_cli.cmd_logs(ctx, args.run_id, args.n)
         if cmd == "cancel":
@@ -925,11 +965,14 @@ def main(argv: list[str] | None = None) -> int:
         if cmd == "queue":
             sub = args.queue_command
             if sub == "add":
-                return job_cli.cmd_queue_add(ctx, args.machine, args.repo, args.job,
-                                             args.extra, args.resume_from, args.allow_duplicate)
+                return job_cli.cmd_queue_add(
+                    ctx, args.machine, args.repo, args.job, args.extra,
+                    args.resume_from, args.allow_duplicate, args.self_machine,
+                    args.expect_head, args.client_id, args.json)
             if sub == "list":
                 return job_cli.cmd_queue_list(ctx, refresh=getattr(args, "refresh", False),
-                                              only_pending=getattr(args, "pending", False))
+                                              only_pending=getattr(args, "pending", False),
+                                              json_output=getattr(args, "json", False))
             if sub == "run":
                 return job_cli.cmd_queue_run(ctx, args.poll, args.once, args.dry_run,
                                              getattr(args, "detach", False))
@@ -937,6 +980,8 @@ def main(argv: list[str] | None = None) -> int:
                 return job_cli.cmd_queue_status(ctx)
             if sub == "retry":
                 return job_cli.cmd_queue_retry(ctx, args.entry)
+            if sub == "service":
+                return job_cli.cmd_queue_service(ctx, args.action, args.poll)
             if sub == "clear":
                 return job_cli.cmd_queue_clear(ctx, args.all)
             if sub == "remove":

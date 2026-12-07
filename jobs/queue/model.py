@@ -37,6 +37,10 @@ class QueueEntry:
     checked: str = ""
     id: str = field(default_factory=lambda: f"q{secrets.token_hex(4)}")
     order: int = 0
+    # Handoff metadata: the controller's idempotency key and the git commit the
+    # enqueueing controller expects this host to run.
+    client_id: str = ""
+    expect_head: str = ""
 
     @property
     def key(self) -> tuple[str, str, str, str]:
