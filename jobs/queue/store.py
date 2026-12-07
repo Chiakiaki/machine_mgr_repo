@@ -77,13 +77,15 @@ class QueueStore:
 
     def merge_save(self) -> None:
         """Persist, first merging writes from other processes (scheduler-side save)."""
-        with mutation_lock(self.path.with_name(self.path.name + ".lock")):
+        # The writer mutex, not the scheduler lock: the scheduler holds the
+        # latter for its lifetime, so re-taking it here would deadlock.
+        with mutation_lock(self.path.with_name(self.path.name + ".write.lock")):
             self._merge_disk()
             self._write()
 
     def merge_from_disk(self) -> None:
         """Refresh from disk (scheduler loop): pick up additions, keep our statuses."""
-        with mutation_lock(self.path.with_name(self.path.name + ".lock")):
+        with mutation_lock(self.path.with_name(self.path.name + ".write.lock")):
             self._merge_disk()
 
     # ── queries ────────────────────────────────────────────────────────────

@@ -1,8 +1,8 @@
 # machine_mgr handoff ledger — controller-side record; the compute host owns its queue
 version: 1
-updated: '2026-12-07T19:20:57+00:00'
-submissions_count: 2
-submissions_sha256: 2640c5ffbd80ba808c9df32e007689a130daf75455bb043cd7b9c9a159b0c6cd
+updated: '2026-12-07T19:22:54+00:00'
+submissions_count: 4
+submissions_sha256: 70532ddef6ccb737f1bcecd9b51e4490e6e01589dd8f589cd52ac47171ea41b7
 submissions:
 - client_id: h66355d29d81d
   machine: alienware-m15-r6
@@ -25,4 +25,26 @@ submissions:
   extra: --num_timesteps 20000
   resume_from: ''
   created: '2026-12-07T19:20:57+00:00'
+  status: pending
+- client_id: h478a1c202bcf
+  machine: alienware-m15-r6
+  repo: bdp_benchmark
+  job: scripts/job_scripts/benchmark/metadrive_native_builtin_benchmark.yaml
+  entry_id: q033ee0e2
+  run_id: ''
+  expect_head: 890b0f4415cebc89495c676066554afe56401242
+  extra: --num_timesteps 20000
+  resume_from: ''
+  created: '2026-12-07T19:22:38+00:00'
+  status: pending
+- client_id: h0607ab71a62f
+  machine: alienware-m15-r6
+  repo: bdp_benchmark
+  job: scripts/job_scripts/benchmark/metadrive_native_builtin_benchmark.yaml
+  entry_id: q94b6a0c8
+  run_id: ''
+  expect_head: 890b0f4415cebc89495c676066554afe56401242
+  extra: --num_timesteps 21000
+  resume_from: ''
+  created: '2026-12-07T19:22:54+00:00'
   status: pending
